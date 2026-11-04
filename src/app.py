@@ -79,7 +79,10 @@ async def chat(message, history):
 app = gr.ChatInterface(
     fn=chat,
     title="Melisa Agent - AClimate",
-    description="Asistente de informacion agroclimatica para Guatemala, Honduras, Nicaragua, y Colombia Amazonía"
+    description=(
+        "Asistente de informacion agroclimatica para Guatemala, Nicaragua, "
+        "El Salvador y la Amazonía colombiana"
+    ),
 )
 
 app.launch(server_port=PORT, server_name=ACLIMATE_AGENT_HOST)

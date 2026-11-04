@@ -2,6 +2,8 @@
 
 AI assistant for agroclimatic information powered by the [AClimate](https://aclimate.org) MCP server. Provides a Gradio chat interface where agricultural technicians, farmers, and researchers can query real climate data through natural language.
 
+Current data coverage (station-based): Guatemala, Nicaragua, El Salvador, and the Colombian Amazon. Available variables vary by station; agroclimatic indicators are currently served for El Salvador only.
+
 ## Requirements
 
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) (package manager)
@@ -26,13 +28,15 @@ The agent is configured via environment variables. Create a `.env` file or expor
 | Variable | Default | Description |
 |---|---|---|
 | `ACLIMATE_MCP_URL` | `https://mcp.aclimate.org/mcp` | AClimate MCP server URL |
-| `ACLIMATE_AGENT_MODEL` | `ollama/llama3.1:8b` | LiteLLM model identifier |
+| `ACLIMATE_AGENT_MODEL` | `ollama_chat/llama3.1:8b` | LiteLLM model identifier (use the `ollama_chat/` prefix for native tool calling) |
 | `ACLIMATE_AGENT_API_BASE` | `http://localhost:11434` | LLM API base URL (e.g. your Ollama instance) |
+| `ACLIMATE_AGENT_PORT` | `7860` | Port for the Gradio interface |
+| `ACLIMATE_AGENT_HOST` | `localhost` | Bind address (`0.0.0.0` to listen on all interfaces) |
 
 Example using a different Ollama host:
 
 ```bash
-export ACLIMATE_AGENT_MODEL="ollama/llama3.1:8b"
+export ACLIMATE_AGENT_MODEL="ollama_chat/llama3.1:8b"
 export ACLIMATE_AGENT_API_BASE="http://localhost:11434"
 ```
 
@@ -62,14 +66,24 @@ uv run tests/test_mcp_connection.py
 uv run tests\test_mcp_connection.py
 ```
 
-**Test 2 — Agent integration:** sends a sample query through the full agent loop and prints the response.
+**Test 2 — Agent integration:** sends a sample query through the full agent loop and prints the response (requires the LLM backend to be reachable).
 
 ```bash
 # Linux
-uv run tests/test_agent.py
+uv run src/test_agent.py
 
 # Windows
-uv run tests\test_agent.py
+uv run src\test_agent.py
+```
+
+**Debug — tool schemas:** prints the input schema of every tool exposed by the MCP server. Useful to verify argument names before changing the system prompt.
+
+```bash
+# Linux
+uv run tests/debug_tool_schemas.py
+
+# Windows
+uv run tests\debug_tool_schemas.py
 ```
 
 ## Project structure
@@ -78,10 +92,11 @@ uv run tests\test_agent.py
 melisa_agent/
 ├── src/
 │   ├── app.py              # Gradio chat interface (entry point)
-│   └── aclimate_agent.py   # AClimateAgent class
+│   ├── aclimate_agent.py   # AClimateAgent class
+│   └── test_agent.py       # End-to-end agent test
 ├── tests/
-│   ├── test_agent.py       # End-to-end agent test
-│   └── test_mcp_connection.py  # MCP connectivity test
+│   ├── test_mcp_connection.py   # MCP connectivity test
+│   └── debug_tool_schemas.py    # Dumps tool input schemas
 ├── pyproject.toml
 ├── .python-version         # Python 3.10
 └── uv.lock
