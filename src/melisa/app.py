@@ -9,10 +9,21 @@ the agent's conversation memory from it. That gives per-user isolation
 import gradio as gr
 
 from melisa.agent.core import AClimateAgent
-from melisa.config.settings import Settings
+from melisa.agent.session_store import SessionStore
+from melisa.agent.settings import Settings
+from melisa.logging_setup import configure_logging
 
 # Loaded once at import time; reads .env through load_dotenv().
 SETTINGS = Settings.from_env()
+
+# Make the agent's tool-call logs visible on the console from startup
+# (which tool runs, with which arguments; DEBUG adds full results).
+configure_logging(SETTINGS.log_level)
+
+# One structured AgentMemory per browser session (LRU-capped). The TEXT
+# history still comes from Gradio; this keeps only the structured state
+# (location, country, detail level, ...) the skills read and write.
+SESSIONS = SessionStore()
 
 
 def extract_text(content) -> str:
@@ -80,20 +91,27 @@ def build_memory_from_history(history: list) -> list:
     return memory[-SETTINGS.max_history_messages:]
 
 
-async def chat(message, history):
+async def chat(message, history, request: gr.Request = None):
     """Gradio ChatInterface callback: one user turn.
 
-    A NEW agent is created per call so no state is shared between users;
-    the session lives in the history Gradio maintains per browser.
+    A NEW agent is created per call so no loop state is shared between
+    users. Two things persist across the turns of one browser session:
+    the text history (kept by Gradio and rebuilt here) and the structured
+    ``AgentMemory`` (kept in ``SESSIONS``, keyed by Gradio's session hash).
 
     Args:
         message: The text the user just sent.
         history: That session's previous messages (Gradio format).
+        request: Injected by Gradio; carries the session hash.
 
     Returns:
         The agent's answer for this turn.
     """
-    agent = AClimateAgent(SETTINGS)
+    # Derive a stable session id; fall back to a shared bucket when the
+    # request is unavailable (e.g. direct programmatic calls in tests).
+    session_id = request.session_hash if request else "default"
+
+    agent = AClimateAgent(SETTINGS, state=SESSIONS.get(session_id))
     agent.memory = build_memory_from_history(history)
 
     return await agent.chat(message)

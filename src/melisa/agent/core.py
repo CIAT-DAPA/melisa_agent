@@ -13,19 +13,20 @@
 
 What changed vs v1 is only the wiring: MCP connectivity lives in
 ``melisa.mcp_client``, prompt assembly in ``melisa.agent.prompt_builder``,
-configuration in ``melisa.config`` and session state in
+configuration in ``melisa.agent.settings`` and session state in
 ``melisa.agent.memory``.
 """
 
 import json
 import logging
+import re
 from typing import Any, Optional
 
 from litellm import acompletion
 
 from melisa.agent.memory import AgentMemory
 from melisa.agent.prompt_builder import build_system_prompt
-from melisa.config.settings import Settings
+from melisa.agent.settings import Settings
 from melisa.mcp_client.aclimate import execute_tool, open_aclimate_session
 from melisa.skills import get_active_skills
 
@@ -126,21 +127,58 @@ class AClimateAgent:
         # Keep the MCP context open for the complete tool-calling loop so
         # every tools/call of this turn reuses one HTTP session.
         async with open_aclimate_session(self.settings.mcp_url) as (session, tools):
+            # Merge the skills' LOCAL tools with the server's tools so the
+            # model sees one flat tool list; the loop routes local names
+            # in-process and everything else to the MCP server.
+            all_tools = [*tools, *self._collect_local_tools()]
+
             logger.debug(
-                "Tools: %s", [tool["function"]["name"] for tool in tools]
+                "Tools: %s", [tool["function"]["name"] for tool in all_tools]
             )
 
             system_prompt = build_system_prompt(
-                tools=tools,
+                tools=all_tools,
                 skills=self.skills,
                 memory=self.state,
             )
 
             return await self._run_agent_loop(
                 session=session,
-                tools=tools,
+                tools=all_tools,
                 system_prompt=system_prompt,
             )
+
+    def _collect_local_tools(self) -> list:
+        """Gather every local tool definition declared by active skills.
+
+        Returns:
+            OpenAI-format tool definitions, in skill registration order.
+        """
+        local_tools: list = []
+
+        # Loop: each skill contributes zero or more local tools.
+        for skill in self.skills:
+            local_tools.extend(skill.local_tools())
+
+        return local_tools
+
+    def _find_skill_for_tool(self, tool_name: str):
+        """Find the active skill that owns a local tool, if any.
+
+        Args:
+            tool_name: Name of the tool the model asked to call.
+
+        Returns:
+            The owning ``Skill`` instance, or ``None`` when the tool is
+            not local (meaning it must be executed on the MCP server).
+        """
+        # Loop: first skill that declares the tool wins (names must be
+        # unique across skills; registration order breaks ties).
+        for skill in self.skills:
+            if skill.owns_tool(tool_name):
+                return skill
+
+        return None
 
     async def _run_agent_loop(
         self,
@@ -168,6 +206,13 @@ class AClimateAgent:
         # call; two in a row means it is going in circles.
         stalled_iterations = 0
 
+        # Names the rescue parser accepts: only real tools (MCP + local)
+        # can be rescued from plain text, so quoted examples or data JSON
+        # with made-up names are never executed by mistake.
+        valid_tool_names = {
+            tool.get("function", {}).get("name") for tool in tools
+        }
+
         # Loop: one iteration == one LLM call. Tool calls inside a single
         # response are all executed within the same iteration.
         for iteration in range(1, self.settings.max_iterations + 1):
@@ -190,11 +235,14 @@ class AClimateAgent:
             message = response.choices[0].message
             tool_calls = message.tool_calls or []
 
-            # llama3.1 sometimes emits the tool call as plain JSON text
-            # instead of using the structured channel; rescue it before
-            # mistaking it for a final answer.
+            # Some models emit tool calls as JSON text (bare, fenced in
+            # ```json blocks, or embedded in prose) instead of using the
+            # structured channel; rescue them before mistaking the text
+            # for a final answer.
             if not tool_calls and message.content:
-                rescued = self._extract_text_tool_calls(message.content)
+                rescued = self._extract_text_tool_calls(
+                    message.content, valid_tool_names
+                )
 
                 if rescued:
                     logger.warning(
@@ -296,17 +344,48 @@ class AClimateAgent:
                     }
 
                 else:
-                    logger.info(
-                        "Executing MCP tool %s with arguments %s",
-                        tool_name,
-                        tool_arguments,
-                    )
+                    skill = self._find_skill_for_tool(tool_name)
 
-                    result = await execute_tool(
-                        session=session,
-                        tool_name=tool_name,
-                        tool_arguments=tool_arguments,
-                    )
+                    # Local tools run in-process against the session
+                    # memory; everything else goes to the MCP server.
+                    if skill is not None:
+                        logger.info(
+                            "Executing local tool %s (skill '%s') with %s",
+                            tool_name,
+                            skill.name,
+                            tool_arguments,
+                        )
+
+                        try:
+                            result = skill.handle_tool(
+                                tool_name=tool_name,
+                                arguments=tool_arguments,
+                                memory=self.state,
+                            )
+
+                        except Exception as exc:
+                            # A skill bug must not kill the turn: convert
+                            # it into a tool error the model can read.
+                            logger.exception(
+                                "Local tool %s failed", tool_name
+                            )
+                            result = {
+                                "error": f"Error executing {tool_name}: {exc}",
+                                "is_error": True,
+                            }
+
+                    else:
+                        logger.info(
+                            "Executing MCP tool %s with arguments %s",
+                            tool_name,
+                            tool_arguments,
+                        )
+
+                        result = await execute_tool(
+                            session=session,
+                            tool_name=tool_name,
+                            tool_arguments=tool_arguments,
+                        )
 
                     logger.debug("Result from %s: %s", tool_name, result)
 
@@ -371,68 +450,70 @@ class AClimateAgent:
         return fallback
 
     @staticmethod
-    def _extract_text_tool_calls(content: str) -> list:
-        """Detect tool calls that llama3.1 emitted as plain-text JSON.
+    def _extract_text_tool_calls(content: str, valid_tool_names: set) -> list:
+        """Detect tool calls the model emitted as text instead of using
+        the structured channel.
 
-        Recognized shapes (one JSON object, or several separated by
-        newlines or semicolons)::
+        Handles bare JSON, JSON inside ```json fenced blocks, and JSON
+        objects embedded in prose. Recognized object shapes::
 
             {"type": "function", "name": "tool", "parameters": {...}}
             {"name": "tool", "parameters": {...}}
             {"name": "tool", "arguments": {...}}
 
+        A candidate is rescued ONLY when its ``name`` matches a real tool
+        (``valid_tool_names``), so quoted examples with invented names or
+        plain data JSON are never executed by mistake.
+
         Args:
             content: The assistant message text.
+            valid_tool_names: Names of every tool offered to the model
+                this turn (MCP tools plus skill local tools).
 
         Returns:
-            Rescued tool calls, or ``[]`` when the content is not
-            exclusively tool-call JSON (normal prose must never match).
+            Rescued tool calls (deduplicated, in order of appearance), or
+            ``[]`` when nothing in the text is a valid tool call.
         """
-        text = content.strip()
-
-        # Fast reject: prose answers never start with '{', so anything
-        # else is treated as a normal answer immediately.
-        if not text.startswith("{"):
-            return []
-
-        candidates: list = []
-
-        try:
-            json.loads(text)
-            candidates = [text]
-
-        except json.JSONDecodeError:
-            # The content may hold several JSON objects separated by
-            # newlines or semicolons; split and keep the object-like parts.
-            parts = [
-                p.strip().rstrip(";")
-                for p in text.replace("};", "}\n").splitlines()
-            ]
-            candidates = [p for p in parts if p.startswith("{")]
-
+        decoder = json.JSONDecoder()
         rescued: list = []
+        seen_keys: set = set()
 
-        # Loop: validate every candidate; ONE invalid candidate aborts the
-        # rescue entirely, because mixed content means it was prose.
-        for candidate in candidates:
+        # Loop: every '{' that starts a JSON object whose first key is
+        # "name" or "type" is a potential tool call; raw_decode parses the
+        # complete object from that position, which works equally for bare
+        # JSON, fenced blocks and objects surrounded by prose.
+        for match in re.finditer(r'\{\s*"(?:name|type)"', content):
             try:
-                obj = json.loads(candidate)
+                obj, _ = decoder.raw_decode(content[match.start():])
 
             except json.JSONDecodeError:
-                return []
+                # Not a complete/valid object at this position: skip it.
+                continue
 
             # The candidate must be a JSON object to be a tool call.
             if not isinstance(obj, dict):
-                return []
+                continue
 
             name = obj.get("name")
             arguments = obj.get("parameters", obj.get("arguments"))
 
-            # A tool call needs a string name and a dict of arguments;
-            # anything else (e.g. a data payload) is a normal answer.
+            # A tool call needs a string name and a dict of arguments.
             if not isinstance(name, str) or not isinstance(arguments, dict):
-                return []
+                continue
 
+            # Reject names that are not real tools this turn: this is the
+            # safety filter that keeps quoted examples from running.
+            if name not in valid_tool_names:
+                continue
+
+            # Deduplicate identical calls repeated in the same message
+            # (models often paste the same JSON block twice).
+            key = name + ":" + json.dumps(arguments, sort_keys=True, default=str)
+
+            if key in seen_keys:
+                continue
+
+            seen_keys.add(key)
             rescued.append(_RescuedToolCall(name=name, arguments=arguments))
 
         return rescued

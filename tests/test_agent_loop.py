@@ -22,7 +22,7 @@ import melisa.agent.core as core_module
 from melisa.agent.core import AClimateAgent
 from melisa.agent.memory import AgentMemory
 from melisa.agent.prompt_builder import build_system_prompt
-from melisa.config.settings import Settings
+from melisa.agent.settings import Settings
 
 
 def make_settings() -> Settings:
@@ -38,6 +38,7 @@ def make_settings() -> Settings:
         max_tokens=1024,
         temperature=0.1,
         num_ctx=8192,
+        log_level="INFO",
     )
 
 
@@ -134,9 +135,20 @@ async def run_script(script: list) -> tuple:
     core_module.acompletion = fake_completion
     core_module.execute_tool = fake_execute_tool
 
+    # The rescue parser only accepts names of REAL tools, so the loop
+    # receives the definitions of every tool used by the test scripts.
+    tool_defs = [
+        {"function": {"name": name, "description": "test tool"}}
+        for name in (
+            "search_locations_by_name",
+            "get_available_climate_daily_date_ranges",
+            "get_daily_climate",
+        )
+    ]
+
     answer = await agent._run_agent_loop(
         session=None,
-        tools=[],
+        tools=tool_defs,
         system_prompt={"role": "system", "content": "test"},
     )
 
@@ -212,6 +224,53 @@ def test_prose_is_not_rescued() -> None:
     print("PASS prose passthrough")
 
 
+def test_fenced_json_in_prose_is_rescued() -> None:
+    """A tool call fenced in ```json inside prose is rescued and run.
+
+    This reproduces the llama failure mode where the model narrates the
+    plan and pastes the call (even twice) instead of invoking it.
+    """
+    narrated = (
+        "Para responder, primero debemos identificar la ubicacion.\n\n"
+        "```json\n"
+        '{"name": "search_locations_by_name", "parameters": {"name": "CONDAGUA"}}\n'
+        "```\n\n"
+        "Luego procederiamos con los rangos. Comenzamos con la busqueda:\n\n"
+        "```json\n"
+        '{"name": "search_locations_by_name", "parameters": {"name": "CONDAGUA"}}\n'
+        "```\n"
+    )
+
+    answer, executed, _ = asyncio.run(
+        run_script(
+            [
+                ("text", narrated),
+                ("final", "CONDAGUA encontrada."),
+            ]
+        )
+    )
+
+    # The duplicated block must collapse into ONE executed call.
+    assert executed == [("search_locations_by_name", {"name": "CONDAGUA"})]
+    assert answer == "CONDAGUA encontrada."
+    print("PASS fenced JSON in prose rescued (deduplicated)")
+
+
+def test_unknown_tool_in_text_is_not_rescued() -> None:
+    """JSON quoting a NON-existent tool must stay a normal answer."""
+    quoted = (
+        "Una llamada tendria esta forma: "
+        '{"name": "made_up_tool", "parameters": {"x": 1}} '
+        "pero ese no es el punto de tu pregunta."
+    )
+
+    answer, executed, _ = asyncio.run(run_script([("text", quoted)]))
+
+    assert executed == []
+    assert "made_up_tool" in answer
+    print("PASS unknown tool name not rescued")
+
+
 def test_malformed_arguments_survive() -> None:
     """Broken JSON args become a tool error; the turn continues."""
     answer, executed, agent = asyncio.run(
@@ -251,13 +310,15 @@ def test_prompt_builder_includes_memory_and_skills() -> None:
 
     assert prompt["role"] == "system"
     assert "demo_tool" in prompt["content"]
-    assert "SESSION MEMORY" in prompt["content"]
+    # The summary BLOCK header (the base prompt text also mentions the
+    # words "SESSION MEMORY", so the check targets the block header).
+    assert "## SESSION MEMORY (already identified)" in prompt["content"]
     assert "location_type: sitio" in prompt["content"]
     assert "SKILL: dummy" in prompt["content"]
 
-    # An empty memory must contribute nothing.
+    # An empty memory must contribute no summary block.
     empty_prompt = build_system_prompt(tools, [], AgentMemory())
-    assert "SESSION MEMORY" not in empty_prompt["content"]
+    assert "## SESSION MEMORY (already identified)" not in empty_prompt["content"]
     print("PASS prompt builder")
 
 
@@ -267,6 +328,8 @@ if __name__ == "__main__":
     test_repetition_guard_and_stall()
     test_plain_text_rescue()
     test_prose_is_not_rescued()
+    test_fenced_json_in_prose_is_rescued()
+    test_unknown_tool_in_text_is_not_rescued()
     test_malformed_arguments_survive()
     test_prompt_builder_includes_memory_and_skills()
     print("\nAll agent-loop tests passed.")

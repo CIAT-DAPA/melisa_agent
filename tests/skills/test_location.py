@@ -1,0 +1,261 @@
+"""Offline tests for the Location skill (no LLM, no MCP server needed).
+
+Covers:
+1. valid saves for the three location types write the memory correctly;
+2. invalid or inconsistent classifications are rejected as tool errors;
+3. a new save fully replaces the previous location;
+4. loop integration: the agent routes save_location_context in-process
+   (it never reaches the MCP server) and the memory summary shows up in
+   the next prompt;
+5. the SessionStore keeps one memory per session and evicts over the cap.
+
+Run with: uv run tests/skills/test_location.py
+"""
+
+import asyncio
+import json
+import types
+
+import melisa.agent.core as core_module
+from melisa.agent.core import AClimateAgent
+from melisa.agent.memory import AgentMemory
+from melisa.agent.session_store import SessionStore
+from melisa.agent.settings import Settings
+from melisa.skills.location.skill import LocationSkill
+
+
+def make_settings() -> Settings:
+    """Build fixed Settings so tests never depend on the local .env."""
+    return Settings(
+        mcp_url="http://unused",
+        model="test-model",
+        api_base="http://unused",
+        host="localhost",
+        port=7860,
+        max_history_messages=20,
+        max_iterations=15,
+        max_tokens=1024,
+        temperature=0.1,
+        num_ctx=8192,
+        log_level="INFO",
+    )
+
+
+def test_save_sitio() -> None:
+    """A station save writes type, format, country and matches."""
+    skill = LocationSkill()
+    memory = AgentMemory()
+
+    result = skill.handle_tool(
+        "save_location_context",
+        {
+            "location_type": "sitio",
+            "location_format": "location",
+            "country": "AMAZONIA",
+            "locations": [{"name": "CONDAGUA", "id": 4, "country": "AMAZONIA"}],
+        },
+        memory,
+    )
+
+    assert result.get("saved") is True
+    assert memory.location_type == "sitio"
+    assert memory.location_format == "location"
+    assert memory.country == "AMAZONIA"
+    assert memory.locations[0]["name"] == "CONDAGUA"
+    print("PASS save sitio")
+
+
+def test_save_coord_and_area() -> None:
+    """Coord and area saves store their payloads and spatial format."""
+    skill = LocationSkill()
+    memory = AgentMemory()
+
+    result = skill.handle_tool(
+        "save_location_context",
+        {
+            "location_type": "coord",
+            "location_format": "spatial",
+            "coords": [1.28, -76.58],
+            "country": "AMAZONIA",
+        },
+        memory,
+    )
+    assert result.get("saved") is True
+    assert memory.coords == (1.28, -76.58)
+
+    result = skill.handle_tool(
+        "save_location_context",
+        {
+            "location_type": "area",
+            "location_format": "spatial",
+            "area_name": "Putumayo",
+        },
+        memory,
+    )
+    assert result.get("saved") is True
+    assert memory.area_name == "Putumayo"
+    # The coord payload must be gone: a save replaces the previous location.
+    assert memory.coords is None
+    # Country was omitted, so the result must ask for it.
+    assert "country" in result.get("note", "")
+    print("PASS save coord + area (replacement + country note)")
+
+
+def test_invalid_saves_are_errors() -> None:
+    """Bad type, mismatched format or missing payloads return is_error."""
+    skill = LocationSkill()
+    memory = AgentMemory()
+
+    cases = [
+        # Unknown location_type.
+        {"location_type": "city", "location_format": "location"},
+        # Format inconsistent with the type (coord must be spatial).
+        {"location_type": "coord", "location_format": "location"},
+        # coord without coords.
+        {"location_type": "coord", "location_format": "spatial"},
+        # sitio without matches.
+        {"location_type": "sitio", "location_format": "location"},
+        # area without area_name.
+        {"location_type": "area", "location_format": "spatial"},
+        # coords with wrong shape.
+        {
+            "location_type": "coord",
+            "location_format": "spatial",
+            "coords": [1.28],
+        },
+    ]
+
+    # Loop: every invalid case must be rejected and must NOT write memory.
+    for arguments in cases:
+        result = skill.handle_tool("save_location_context", arguments, memory)
+        assert result.get("is_error") is True, arguments
+
+    assert memory.location_type is None
+    print("PASS invalid saves rejected:", len(cases), "cases")
+
+
+def test_loop_routes_local_tool() -> None:
+    """The agent executes save_location_context in-process (not via MCP)."""
+    agent = AClimateAgent(make_settings(), skills=[LocationSkill()])
+    mcp_calls: list = []
+    steps = iter(
+        [
+            # Model searches (MCP), then saves (local), then answers.
+            ("tools", [("search_locations_by_name", {"name": "CONDAGUA"})]),
+            (
+                "tools",
+                [
+                    (
+                        "save_location_context",
+                        {
+                            "location_type": "sitio",
+                            "location_format": "location",
+                            "country": "AMAZONIA",
+                            "locations": [{"name": "CONDAGUA", "id": 4}],
+                        },
+                    )
+                ],
+            ),
+            ("final", "CONDAGUA saved and ready."),
+        ]
+    )
+
+    class FakeFunction:
+        def __init__(self, name, arguments):
+            self.name = name
+            self.arguments = arguments
+
+    class FakeToolCall:
+        count = 0
+
+        def __init__(self, name, arguments):
+            FakeToolCall.count += 1
+            self.id = f"c{FakeToolCall.count}"
+            self.function = FakeFunction(name, arguments)
+
+        def model_dump(self):
+            return {
+                "id": self.id,
+                "function": {
+                    "name": self.function.name,
+                    "arguments": self.function.arguments,
+                },
+            }
+
+    async def fake_completion(**kwargs):
+        """Serve the next scripted step as an LLM response."""
+        kind, payload = next(steps)
+        message = types.SimpleNamespace(content=None, tool_calls=None)
+
+        # Branch on the step kind to shape the fake response.
+        if kind == "final":
+            message.content = payload
+        else:
+            message.tool_calls = [
+                FakeToolCall(n, json.dumps(a)) for n, a in payload
+            ]
+
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=message)]
+        )
+
+    async def fake_execute_tool(session, tool_name, tool_arguments):
+        """Record MCP-routed calls only."""
+        mcp_calls.append(tool_name)
+        return {"content": ["ok"], "is_error": False}
+
+    core_module.acompletion = fake_completion
+    core_module.execute_tool = fake_execute_tool
+
+    answer = asyncio.run(
+        agent._run_agent_loop(
+            session=None,
+            tools=[],
+            system_prompt={"role": "system", "content": "test"},
+        )
+    )
+
+    assert answer == "CONDAGUA saved and ready."
+    # The search went to MCP; the save did NOT.
+    assert mcp_calls == ["search_locations_by_name"]
+    # The memory was written by the local tool.
+    assert agent.state.location_type == "sitio"
+    assert agent.state.country == "AMAZONIA"
+    # And the next prompt would carry the session state.
+    assert "location_type: sitio" in agent.state.to_prompt_summary()
+    print("PASS loop routes local tool + memory persisted")
+
+
+def test_session_store() -> None:
+    """One memory per session id; LRU eviction beyond the cap."""
+    store = SessionStore(max_sessions=2)
+
+    memory_a = store.get("a")
+    memory_a.country = "GUATEMALA"
+
+    # Same id returns the same instance with its state intact.
+    assert store.get("a") is memory_a
+    assert store.get("a").country == "GUATEMALA"
+
+    # Different ids get independent memories.
+    memory_b = store.get("b")
+    assert memory_b is not memory_a
+
+    # Refresh "a" so "b" becomes the least-recently-used entry...
+    store.get("a")
+
+    # ...then adding a third session evicts "b", while "a" survives.
+    store.get("c")
+    assert store.get("a") is memory_a
+    assert store.get("b") is not memory_b
+    print("PASS session store (isolation + LRU)")
+
+
+if __name__ == "__main__":
+    # Each test is independent; run them all and fail loudly on error.
+    test_save_sitio()
+    test_save_coord_and_area()
+    test_invalid_saves_are_errors()
+    test_loop_routes_local_tool()
+    test_session_store()
+    print("\nAll location-skill tests passed.")

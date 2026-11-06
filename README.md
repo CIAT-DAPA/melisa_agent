@@ -8,7 +8,7 @@ Current data coverage (station-based): Guatemala, Nicaragua, El Salvador, and th
 
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) (package manager)
 - Python 3.10
-- An LLM backend accessible via [LiteLLM](https://docs.litellm.ai/) (default: Ollama with `llama3.1:8b`)
+- An LLM backend accessible via [LiteLLM](https://docs.litellm.ai/) (default: Ollama with `llama3.3`)
 
 ## Setup
 
@@ -28,7 +28,7 @@ The agent is configured via environment variables. Copy `.env.example` to `.env`
 | Variable | Default | Description |
 |---|---|---|
 | `ACLIMATE_MCP_URL` | `https://mcp.aclimate.org/mcp` | AClimate MCP server URL |
-| `ACLIMATE_AGENT_MODEL` | `ollama_chat/llama3.1:8b` | LiteLLM model identifier (use the `ollama_chat/` prefix for native tool calling) |
+| `ACLIMATE_AGENT_MODEL` | `ollama_chat/llama3.3` | LiteLLM model identifier (use the `ollama_chat/` prefix for native tool calling) |
 | `ACLIMATE_AGENT_API_BASE` | `http://localhost:11434` | LLM API base URL (e.g. your Ollama instance) |
 | `ACLIMATE_AGENT_HOST` | `localhost` | Bind address (`0.0.0.0` to listen on all interfaces) |
 | `ACLIMATE_AGENT_PORT` | `7860` | Port for the Gradio interface |
@@ -37,6 +37,7 @@ The agent is configured via environment variables. Copy `.env.example` to `.env`
 | `ACLIMATE_AGENT_MAX_TOKENS` | `1024` | Completion token limit per LLM call |
 | `ACLIMATE_AGENT_TEMPERATURE` | `0.1` | LLM sampling temperature |
 | `ACLIMATE_AGENT_NUM_CTX` | `8192` | Ollama context window (its 2048 default truncates the prompt) |
+| `ACLIMATE_AGENT_LOG_LEVEL` | `INFO` | Agent log level: `INFO` shows each tool call with its arguments, `DEBUG` adds full results |
 
 ## Running the app
 

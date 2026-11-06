@@ -6,13 +6,17 @@ A skill is a folder ``src/melisa/skills/<skill_name>/`` with:
   system prompt by the prompt builder. This is the ONLY place where the
   skill's behaviour is described to the model.
 - ``skill.py``: a ``Skill`` subclass declaring the memory contract
-  (which ``AgentMemory`` fields it reads/writes) and optional local tools.
+  (which ``AgentMemory`` fields it reads/writes) and optional LOCAL tools
+  the agent loop executes in-process (as opposed to MCP tools, which run
+  on the server).
 - ``__init__.py``: exposes the subclass.
 
 Skills become active by being added to ``melisa.skills.ACTIVE_SKILLS``.
 """
 
 from importlib import resources
+
+from melisa.agent.memory import AgentMemory
 
 
 class Skill:
@@ -57,12 +61,53 @@ class Skill:
     def local_tools(self) -> list:
         """Return extra tool definitions (OpenAI format) this skill adds.
 
-        Most skills only need the MCP tools plus prompt instructions, so
-        the default is an empty list. Skills that persist values into
-        ``AgentMemory`` (e.g. Location) override this to expose local
-        "save to memory" tools that the agent loop executes in-process.
+        These tools are executed IN-PROCESS by the agent loop (they never
+        reach the MCP server). Most skills only need the MCP tools plus
+        prompt instructions, so the default is an empty list; skills that
+        persist values into ``AgentMemory`` (e.g. Location) override this.
 
         Returns:
             A list of OpenAI-format tool definition dicts (possibly empty).
         """
         return []
+
+    def owns_tool(self, tool_name: str) -> bool:
+        """Tell whether ``tool_name`` is one of this skill's local tools.
+
+        Args:
+            tool_name: Name of the tool the model asked to call.
+
+        Returns:
+            True when this skill defined the tool in ``local_tools()``.
+        """
+        # Loop: compare against each declared local tool's name; the
+        # definitions are few, so a linear scan is fine.
+        for tool in self.local_tools():
+            if tool.get("function", {}).get("name") == tool_name:
+                return True
+
+        return False
+
+    def handle_tool(
+        self,
+        tool_name: str,
+        arguments: dict,
+        memory: AgentMemory,
+    ) -> dict:
+        """Execute one of this skill's local tools.
+
+        Args:
+            tool_name: Name of the local tool being called.
+            arguments: Parsed arguments from the model.
+            memory: The session's ``AgentMemory`` to read/write.
+
+        Returns:
+            A JSON-serializable result dict fed back to the model, with
+            ``is_error: True`` when validation failed (never raises for
+            bad model input: errors go back as tool results).
+        """
+        # The base class owns no tools; reaching here is a wiring bug.
+        raise NotImplementedError(
+            f"Skill '{self.name}' received tool '{tool_name}' "
+            "but does not implement handle_tool()."
+        )

@@ -1,4 +1,4 @@
-"""Typed application settings.
+"""Typed application settings (lives in ``melisa.agent``).
 
 This module is the ONLY place in the codebase that reads environment
 variables. Every other module receives a ``Settings`` instance, so the
@@ -31,6 +31,9 @@ class Settings:
         temperature: Sampling temperature for the LLM.
         num_ctx: Context window requested from Ollama. The Ollama default
             (2048) silently truncates the prompt, so keep this >= 8192.
+        log_level: Logging level for the ``melisa`` loggers (DEBUG, INFO,
+            WARNING, ...). INFO shows every tool call with its arguments;
+            DEBUG adds full tool results and the per-iteration memory.
     """
 
     mcp_url: str
@@ -43,6 +46,7 @@ class Settings:
     max_tokens: int
     temperature: float
     num_ctx: int
+    log_level: str
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -61,7 +65,7 @@ class Settings:
 
         return cls(
             mcp_url=os.getenv("ACLIMATE_MCP_URL", "https://mcp.aclimate.org/mcp"),
-            model=os.getenv("ACLIMATE_AGENT_MODEL", "ollama_chat/llama3.1:8b"),
+            model=os.getenv("ACLIMATE_AGENT_MODEL", "ollama_chat/llama3.3"),
             api_base=os.getenv("ACLIMATE_AGENT_API_BASE", "http://localhost:11434"),
             host=os.getenv("ACLIMATE_AGENT_HOST", "localhost"),
             port=int(os.getenv("ACLIMATE_AGENT_PORT", "7860")),
@@ -70,4 +74,5 @@ class Settings:
             max_tokens=int(os.getenv("ACLIMATE_AGENT_MAX_TOKENS", "1024")),
             temperature=float(os.getenv("ACLIMATE_AGENT_TEMPERATURE", "0.1")),
             num_ctx=int(os.getenv("ACLIMATE_AGENT_NUM_CTX", "8192")),
+            log_level=os.getenv("ACLIMATE_AGENT_LOG_LEVEL", "INFO"),
         )
