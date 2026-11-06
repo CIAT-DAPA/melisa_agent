@@ -1,0 +1,272 @@
+"""Offline tests for the agent loop (no LLM, no MCP server needed).
+
+The LLM (``acompletion``) and the MCP execution (``execute_tool``) are
+replaced with fakes, so these tests validate the loop's guarantees:
+
+1. happy path: sequential tool calls end in a final answer;
+2. repetition guard: identical calls (even with reordered arguments)
+   hit the cache and the turn is aborted after two stalled iterations;
+3. plain-text rescue: tool calls emitted as JSON text still execute;
+4. malformed arguments: returned to the model as a tool error, the turn
+   survives and the model can correct itself;
+5. prompt assembly: memory summary and skill fragments are included.
+
+Run with: uv run tests/test_agent_loop.py
+"""
+
+import asyncio
+import json
+import types
+
+import melisa.agent.core as core_module
+from melisa.agent.core import AClimateAgent
+from melisa.agent.memory import AgentMemory
+from melisa.agent.prompt_builder import build_system_prompt
+from melisa.config.settings import Settings
+
+
+def make_settings() -> Settings:
+    """Build fixed Settings so tests never depend on the local .env."""
+    return Settings(
+        mcp_url="http://unused",
+        model="test-model",
+        api_base="http://unused",
+        host="localhost",
+        port=7860,
+        max_history_messages=20,
+        max_iterations=15,
+        max_tokens=1024,
+        temperature=0.1,
+        num_ctx=8192,
+    )
+
+
+class FakeFunction:
+    """Stands in for a native tool call's .function attribute."""
+
+    def __init__(self, name: str, arguments: str) -> None:
+        self.name = name
+        self.arguments = arguments
+
+
+class FakeToolCall:
+    """Stands in for a native (structured) tool call object."""
+
+    _counter = 0
+
+    def __init__(self, name: str, arguments: str) -> None:
+        FakeToolCall._counter += 1
+        self.id = f"call_{FakeToolCall._counter}"
+        self.function = FakeFunction(name, arguments)
+
+    def model_dump(self) -> dict:
+        """Serialize like litellm's tool-call objects do."""
+        return {
+            "id": self.id,
+            "function": {
+                "name": self.function.name,
+                "arguments": self.function.arguments,
+            },
+        }
+
+
+class FakeMessage:
+    """Stands in for one LLM response message."""
+
+    def __init__(self, content, tool_calls) -> None:
+        self.content = content
+        self.tool_calls = tool_calls
+
+
+def make_response(message: FakeMessage):
+    """Wrap a FakeMessage the way litellm's response object does."""
+    return types.SimpleNamespace(
+        choices=[types.SimpleNamespace(message=message)]
+    )
+
+
+async def run_script(script: list) -> tuple:
+    """Drive one agent turn against a scripted sequence of LLM replies.
+
+    Args:
+        script: Steps consumed one per loop iteration. Each step is one of
+            ("tools", [(name, args_dict), ...])  -> structured tool calls
+            ("badjson", name, raw_args_string)   -> structured call, broken args
+            ("text", content)                    -> plain text content
+            ("final", content)                   -> final answer, no calls
+
+    Returns:
+        (answer, executed, agent): the turn's final text, the list of
+        (tool, args) actually executed against the fake MCP, and the agent.
+    """
+    agent = AClimateAgent(make_settings(), skills=[])
+    executed: list = []
+    steps = iter(script)
+
+    async def fake_completion(**kwargs):
+        """Return the next scripted LLM reply (final answer when exhausted)."""
+        try:
+            step = next(steps)
+        except StopIteration:
+            step = ("final", "script exhausted")
+
+        kind = step[0]
+
+        # Each branch below builds the response shape for that step kind.
+        if kind == "final":
+            return make_response(FakeMessage(step[1], None))
+        if kind == "text":
+            return make_response(FakeMessage(step[1], None))
+        if kind == "badjson":
+            return make_response(
+                FakeMessage(None, [FakeToolCall(step[1], step[2])])
+            )
+        # kind == "tools": structured calls with well-formed JSON args.
+        calls = [FakeToolCall(n, json.dumps(a)) for n, a in step[1]]
+        return make_response(FakeMessage(None, calls))
+
+    async def fake_execute_tool(session, tool_name, tool_arguments):
+        """Record the call and return a canned success result."""
+        executed.append((tool_name, tool_arguments))
+        return {"content": [f"data from {tool_name}"], "is_error": False}
+
+    # Patch the names the agent core actually uses.
+    core_module.acompletion = fake_completion
+    core_module.execute_tool = fake_execute_tool
+
+    answer = await agent._run_agent_loop(
+        session=None,
+        tools=[],
+        system_prompt={"role": "system", "content": "test"},
+    )
+
+    return answer, executed, agent
+
+
+def test_happy_path() -> None:
+    """Sequential tool calls end in the scripted final answer."""
+    answer, executed, _ = asyncio.run(
+        run_script(
+            [
+                ("tools", [("search_locations_by_name", {"name": "CONDAGUA"})]),
+                ("tools", [("get_available_climate_daily_date_ranges", {"location_id": 4})]),
+                ("tools", [("get_daily_climate", {"location_id": 4, "start_date": "2020-01-01", "end_date": "2020-12-31"})]),
+                ("final", "Total rainfall 2020: 3200 mm."),
+            ]
+        )
+    )
+
+    assert answer == "Total rainfall 2020: 3200 mm."
+    assert [name for name, _ in executed] == [
+        "search_locations_by_name",
+        "get_available_climate_daily_date_ranges",
+        "get_daily_climate",
+    ]
+    print("PASS happy path")
+
+
+def test_repetition_guard_and_stall() -> None:
+    """Identical calls (even reordered args) execute once, then abort."""
+    answer, executed, _ = asyncio.run(
+        run_script(
+            [
+                ("tools", [("get_daily_climate", {"location_id": 4, "start_date": "2020-01-01"})]),
+                ("tools", [("get_daily_climate", {"start_date": "2020-01-01", "location_id": 4})]),
+                ("tools", [("get_daily_climate", {"location_id": 4, "start_date": "2020-01-01"})]),
+                ("final", "should never be reached"),
+            ]
+        )
+    )
+
+    # Only the first call reaches the (fake) server...
+    assert len(executed) == 1
+    # ...and two stalled iterations abort the turn with the notice.
+    assert "No fue posible avanzar" in answer
+    print("PASS repetition guard + stall")
+
+
+def test_plain_text_rescue() -> None:
+    """A tool call emitted as JSON text is rescued and executed."""
+    answer, executed, _ = asyncio.run(
+        run_script(
+            [
+                ("text", '{"type": "function", "name": "search_locations_by_name", "parameters": {"name": "CONDAGUA"}}'),
+                ("final", "CONDAGUA is available."),
+            ]
+        )
+    )
+
+    assert executed == [("search_locations_by_name", {"name": "CONDAGUA"})]
+    assert answer == "CONDAGUA is available."
+    print("PASS plain-text rescue")
+
+
+def test_prose_is_not_rescued() -> None:
+    """Normal prose (and bare JSON data) must pass through as the answer."""
+    answer, executed, _ = asyncio.run(
+        run_script([("text", "Hola, soy Melisa. Sobre que estacion necesitas datos?")])
+    )
+
+    assert executed == []
+    assert answer.startswith("Hola, soy Melisa")
+    print("PASS prose passthrough")
+
+
+def test_malformed_arguments_survive() -> None:
+    """Broken JSON args become a tool error; the turn continues."""
+    answer, executed, agent = asyncio.run(
+        run_script(
+            [
+                ("badjson", "search_locations_by_name", '{"name": "CONDAGUA'),
+                ("tools", [("search_locations_by_name", {"name": "CONDAGUA"})]),
+                ("final", "Recovered fine."),
+            ]
+        )
+    )
+
+    assert answer == "Recovered fine."
+    assert executed == [("search_locations_by_name", {"name": "CONDAGUA"})]
+
+    # The error must have been fed back to the model as a tool result.
+    tool_messages = [m for m in agent.memory if m.get("role") == "tool"]
+    assert any("invalid arguments" in m["content"] for m in tool_messages)
+    print("PASS malformed arguments")
+
+
+def test_prompt_builder_includes_memory_and_skills() -> None:
+    """Memory summary and skill fragments land in the system prompt."""
+
+    class DummySkill:
+        """Minimal stand-in for a Skill with a fixed fragment."""
+
+        def prompt_fragment(self) -> str:
+            return "## SKILL: dummy\nAlways say hello."
+
+    memory = AgentMemory()
+    memory.location_type = "sitio"
+    memory.country = "GUATEMALA"
+
+    tools = [{"function": {"name": "demo_tool", "description": "demo"}}]
+    prompt = build_system_prompt(tools, [DummySkill()], memory)
+
+    assert prompt["role"] == "system"
+    assert "demo_tool" in prompt["content"]
+    assert "SESSION MEMORY" in prompt["content"]
+    assert "location_type: sitio" in prompt["content"]
+    assert "SKILL: dummy" in prompt["content"]
+
+    # An empty memory must contribute nothing.
+    empty_prompt = build_system_prompt(tools, [], AgentMemory())
+    assert "SESSION MEMORY" not in empty_prompt["content"]
+    print("PASS prompt builder")
+
+
+if __name__ == "__main__":
+    # Each test is independent; run them all and fail loudly on error.
+    test_happy_path()
+    test_repetition_guard_and_stall()
+    test_plain_text_rescue()
+    test_prose_is_not_rescued()
+    test_malformed_arguments_survive()
+    test_prompt_builder_includes_memory_and_skills()
+    print("\nAll agent-loop tests passed.")

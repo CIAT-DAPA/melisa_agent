@@ -17,87 +17,93 @@ Current data coverage (station-based): Guatemala, Nicaragua, El Salvador, and th
 git clone https://github.com/CIAT-DAPA/melisa_agent.git
 cd melisa_agent
 
-# Install dependencies
+# Install dependencies (also installs the melisa package in editable mode)
 uv sync
 ```
 
 ## Configuration
 
-The agent is configured via environment variables. Create a `.env` file or export them in your shell:
+The agent is configured via environment variables. Copy `.env.example` to `.env` and adjust; every variable is optional and documented there.
 
 | Variable | Default | Description |
 |---|---|---|
 | `ACLIMATE_MCP_URL` | `https://mcp.aclimate.org/mcp` | AClimate MCP server URL |
 | `ACLIMATE_AGENT_MODEL` | `ollama_chat/llama3.1:8b` | LiteLLM model identifier (use the `ollama_chat/` prefix for native tool calling) |
 | `ACLIMATE_AGENT_API_BASE` | `http://localhost:11434` | LLM API base URL (e.g. your Ollama instance) |
-| `ACLIMATE_AGENT_PORT` | `7860` | Port for the Gradio interface |
 | `ACLIMATE_AGENT_HOST` | `localhost` | Bind address (`0.0.0.0` to listen on all interfaces) |
-
-Example using a different Ollama host:
-
-```bash
-export ACLIMATE_AGENT_MODEL="ollama_chat/llama3.1:8b"
-export ACLIMATE_AGENT_API_BASE="http://localhost:11434"
-```
+| `ACLIMATE_AGENT_PORT` | `7860` | Port for the Gradio interface |
+| `ACLIMATE_AGENT_MAX_HISTORY` | `20` | Chat messages rebuilt into the model conversation per turn |
+| `ACLIMATE_AGENT_MAX_ITERATIONS` | `15` | Agent loop iterations per user turn |
+| `ACLIMATE_AGENT_MAX_TOKENS` | `1024` | Completion token limit per LLM call |
+| `ACLIMATE_AGENT_TEMPERATURE` | `0.1` | LLM sampling temperature |
+| `ACLIMATE_AGENT_NUM_CTX` | `8192` | Ollama context window (its 2048 default truncates the prompt) |
 
 ## Running the app
 
 ```bash
-# Linux
-uv run src/app.py
-
-# Windows
-uv run src\app.py
+uv run melisa
 ```
 
-The Gradio interface will be available at `http://localhost:7860`.
+The Gradio interface will be available at `http://localhost:7860` (or the configured host/port).
 
 ## Running the tests
 
-Both test scripts are standalone (no pytest required) and are run directly with `uv run`.
+All test scripts are standalone and run directly with `uv run`.
 
-**Test 1 — MCP connection:** verifies connectivity to the AClimate MCP server and lists available tools.
+**Agent loop (offline, no LLM or server needed):** validates the tool-calling loop guards — repetition cache, stall detection, plain-text tool-call rescue, malformed-argument recovery, and prompt assembly.
 
 ```bash
-# Linux
+uv run tests/test_agent_loop.py
+```
+
+**MCP connection:** verifies connectivity to the AClimate MCP server and lists available tools.
+
+```bash
 uv run tests/test_mcp_connection.py
-
-# Windows
-uv run tests\test_mcp_connection.py
 ```
 
-**Test 2 — Agent integration:** sends a sample query through the full agent loop and prints the response (requires the LLM backend to be reachable).
+**Tool schemas (debug):** prints the input schema of every tool exposed by the MCP server.
 
 ```bash
-# Linux
-uv run src/test_agent.py
-
-# Windows
-uv run src\test_agent.py
-```
-
-**Debug — tool schemas:** prints the input schema of every tool exposed by the MCP server. Useful to verify argument names before changing the system prompt.
-
-```bash
-# Linux
 uv run tests/debug_tool_schemas.py
-
-# Windows
-uv run tests\debug_tool_schemas.py
 ```
 
-## Project structure
+**Agent integration (requires Ollama + server):** sends a sample query through the full agent loop.
+
+```bash
+uv run tests/test_agent.py
+```
+
+## Architecture (v2)
+
+The agent follows a **skills** architecture: each capability is a folder with a `SKILL.md` (model-facing instructions, injected into the system prompt) and a `skill.py` (the `Skill` subclass with its memory contract). Skills share a structured per-session `AgentMemory` (location, country, detail level, country configuration, area polygon).
 
 ```
 melisa_agent/
-├── src/
-│   ├── app.py              # Gradio chat interface (entry point)
-│   ├── aclimate_agent.py   # AClimateAgent class
-│   └── test_agent.py       # End-to-end agent test
+├── src/melisa/
+│   ├── app.py                  # Gradio chat interface (entry point)
+│   ├── config/
+│   │   └── settings.py         # Typed settings; the only reader of .env
+│   ├── agent/
+│   │   ├── core.py             # Tool-calling loop with safety guards
+│   │   ├── memory.py           # AgentMemory: state shared between skills
+│   │   └── prompt_builder.py   # Base prompt + memory summary + SKILL.md fragments
+│   ├── skills/
+│   │   ├── base.py             # Skill base class (SKILL.md pattern)
+│   │   ├── __init__.py         # ACTIVE_SKILLS registry
+│   │   └── <skill_name>/       # One folder per skill:
+│   │       ├── SKILL.md        #   instructions for the model
+│   │       └── skill.py        #   Skill subclass (memory contract, local tools)
+│   └── mcp_client/
+│       └── aclimate.py         # MCP session + tool execution (isolated from the loop)
 ├── tests/
-│   ├── test_mcp_connection.py   # MCP connectivity test
-│   └── debug_tool_schemas.py    # Dumps tool input schemas
+│   ├── test_agent_loop.py      # Offline loop tests
+│   ├── test_agent.py           # End-to-end test (needs LLM + server)
+│   ├── test_mcp_connection.py  # Server connectivity
+│   └── debug_tool_schemas.py   # Tool schema dump
+├── .env.example                # Documented configuration template
 ├── pyproject.toml
-├── .python-version         # Python 3.10
 └── uv.lock
 ```
+
+Planned skills (developed module by module): Location, Detail Level, Country Configuration, Get Area, Climatology, Historical Data.

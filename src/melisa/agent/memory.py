@@ -1,0 +1,107 @@
+"""Structured per-session memory shared between skills.
+
+``AgentMemory`` is the contract between skills: the Location skill WRITES
+``location_type``/``location_format``/``country``/``coords``/``locations``,
+the Country Configuration skill writes ``country_config``, the Detail
+Level skill writes ``detail_level``, and the data skills (Climatology,
+Historical Data) READ all of it to decide which MCP tool to call.
+
+It intentionally holds no conversation text: the chat history lives in
+Gradio's per-browser-session history and is rebuilt each turn by app.py.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+# Allowed values, kept as module constants so skills and tests share them.
+LOCATION_TYPES = ("coord", "sitio", "area")
+LOCATION_FORMATS = ("spatial", "location")
+DETAIL_LEVELS = ("detail", "aggregation", "summary")
+
+
+@dataclass
+class AgentMemory:
+    """Mutable, per-session state the skills read and write.
+
+    Attributes:
+        location_type: "coord", "sitio" or "area"; None until identified.
+        location_format: "spatial" (coord/area) or "location" (sitio).
+        country: Country the current request refers to.
+        coords: (lat, lon) pair when ``location_type == "coord"``.
+        locations: Station matches returned by search_locations_by_name
+            when ``location_type == "sitio"``.
+        area_name: Requested administrative area when ``location_type == "area"``.
+        area_geojson: Polygon of that area as a GeoJSON dict (Get Area skill).
+        detail_level: "detail", "aggregation" or "summary" (Detail Level skill).
+        country_config: Available variables/formats/layers for ``country``
+            (Country Configuration skill).
+    """
+
+    location_type: Optional[str] = None
+    location_format: Optional[str] = None
+    country: Optional[str] = None
+    coords: Optional[tuple] = None
+    locations: list = field(default_factory=list)
+    area_name: Optional[str] = None
+    area_geojson: Optional[dict] = None
+    detail_level: Optional[str] = None
+    country_config: Optional[dict] = None
+
+    def reset_location(self) -> None:
+        """Clear every location-related field.
+
+        Called when the user switches to a different place, so stale
+        coordinates, station matches or polygons are never reused for
+        the new location. ``detail_level`` is kept on purpose: the level
+        of detail requested does not depend on the place.
+        """
+        self.location_type = None
+        self.location_format = None
+        self.country = None
+        self.coords = None
+        self.locations = []
+        self.area_name = None
+        self.area_geojson = None
+
+    def to_prompt_summary(self) -> str:
+        """Render the memory as a short block for the system prompt.
+
+        Only fields that are set are included, so an empty memory adds
+        nothing to the prompt. Data skills rely on this block to know the
+        current location/detail context without re-asking the user.
+
+        Returns:
+            A plain-text block (possibly empty) describing the session state.
+        """
+        lines: list[str] = []
+
+        # Each conditional below checks whether a skill already populated
+        # the field; unset fields are omitted to keep the prompt small.
+        if self.location_type is not None:
+            lines.append(f"- location_type: {self.location_type}")
+        if self.location_format is not None:
+            lines.append(f"- location_format: {self.location_format}")
+        if self.country is not None:
+            lines.append(f"- country: {self.country}")
+        if self.coords is not None:
+            lines.append(f"- coords: {self.coords[0]}, {self.coords[1]}")
+        if self.locations:
+            # Loop: list only name/id of each stored station match to keep
+            # the summary compact even when the search returned many rows.
+            stations = ", ".join(
+                str(loc.get("name", loc)) if isinstance(loc, dict) else str(loc)
+                for loc in self.locations
+            )
+            lines.append(f"- locations: {stations}")
+        if self.area_name is not None:
+            lines.append(f"- area_name: {self.area_name}")
+        if self.detail_level is not None:
+            lines.append(f"- detail_level: {self.detail_level}")
+        if self.country_config is not None:
+            lines.append("- country_config: loaded")
+
+        # If nothing is set yet there is no session state worth injecting.
+        if not lines:
+            return ""
+
+        return "## SESSION MEMORY (already identified)\n" + "\n".join(lines)
