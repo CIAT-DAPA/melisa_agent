@@ -113,6 +113,7 @@ class LocationSkill(Skill):
         tool_name: str,
         arguments: dict,
         memory: AgentMemory,
+        session=None,
     ) -> dict:
         """Validate the classification and write it into memory.
 

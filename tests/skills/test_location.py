@@ -38,6 +38,7 @@ def make_settings() -> Settings:
         temperature=0.1,
         num_ctx=8192,
         log_level="INFO",
+        max_tool_result_chars=6000,
     )
 
 
@@ -226,6 +227,22 @@ def test_loop_routes_local_tool() -> None:
     print("PASS loop routes local tool + memory persisted")
 
 
+def test_fragment_has_resolution_procedure() -> None:
+    """SKILL.md carries the mandatory STEP 0 resolution procedure."""
+    fragment = LocationSkill().prompt_fragment()
+
+    # The procedure must run first on every request...
+    assert "STEP 0" in fragment
+    assert "ALWAYS FIRST, on EVERY request" in fragment
+    # ...cover reuse, replacement and the ask-only-when-empty case...
+    assert "reuse it" in fragment
+    assert "replaces the old one" in fragment
+    assert "ask the user for a location and STOP" in fragment
+    # ...and forbid asking for a country stated in the message.
+    assert "Never ask for something the user already said" in fragment
+    print("PASS fragment has STEP 0 resolution procedure")
+
+
 def test_session_store() -> None:
     """One memory per session id; LRU eviction beyond the cap."""
     store = SessionStore(max_sessions=2)
@@ -257,5 +274,6 @@ if __name__ == "__main__":
     test_save_coord_and_area()
     test_invalid_saves_are_errors()
     test_loop_routes_local_tool()
+    test_fragment_has_resolution_procedure()
     test_session_store()
     print("\nAll location-skill tests passed.")

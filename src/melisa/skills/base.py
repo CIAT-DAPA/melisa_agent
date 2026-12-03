@@ -93,21 +93,56 @@ class Skill:
         tool_name: str,
         arguments: dict,
         memory: AgentMemory,
-    ) -> dict:
+        session=None,
+    ):
         """Execute one of this skill's local tools.
 
         Args:
             tool_name: Name of the local tool being called.
             arguments: Parsed arguments from the model.
             memory: The session's ``AgentMemory`` to read/write.
+            session: The open MCP ``ClientSession`` of this turn. Most
+                skills ignore it; skills that read server resources
+                (e.g. Country Configuration) use it.
 
         Returns:
             A JSON-serializable result dict fed back to the model, with
             ``is_error: True`` when validation failed (never raises for
-            bad model input: errors go back as tool results).
+            bad model input: errors go back as tool results). Overrides
+            MAY be ``async def``: the agent loop awaits the result when
+            it is awaitable.
         """
         # The base class owns no tools; reaching here is a wiring bug.
         raise NotImplementedError(
             f"Skill '{self.name}' received tool '{tool_name}' "
             "but does not implement handle_tool()."
         )
+
+    def validate_mcp_call(
+        self,
+        tool_name: str,
+        arguments: dict,
+        memory: AgentMemory,
+    ):
+        """Pre-flight check of an MCP (server) tool call.
+
+        The agent loop consults every active skill BEFORE sending a call
+        to the MCP server; the first skill that returns a dict VETOES the
+        call, and that dict is fed back to the model as the tool result
+        (so it must carry ``is_error: True`` and a corrective message).
+
+        This is how skills enforce invariants the prompt alone cannot
+        guarantee — e.g. the Climatology skill rejects
+        ``get_point_data_from_coordinates`` calls whose workspace/store
+        were not taken from the country configuration.
+
+        Args:
+            tool_name: Name of the MCP tool about to be called.
+            arguments: Parsed arguments from the model.
+            memory: The session's ``AgentMemory`` (read-only here).
+
+        Returns:
+            ``None`` to allow the call (the default), or an error-result
+            dict to veto it without touching the server.
+        """
+        return None

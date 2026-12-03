@@ -37,6 +37,7 @@ def make_settings() -> Settings:
         temperature=0.1,
         num_ctx=8192,
         log_level="INFO",
+        max_tool_result_chars=6000,
     )
 
 

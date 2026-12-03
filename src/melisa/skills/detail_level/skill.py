@@ -64,6 +64,7 @@ class DetailLevelSkill(Skill):
         tool_name: str,
         arguments: dict,
         memory: AgentMemory,
+        session=None,
     ) -> dict:
         """Validate the level and write it into memory.
 

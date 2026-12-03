@@ -98,10 +98,60 @@ class AgentMemory:
         if self.detail_level is not None:
             lines.append(f"- detail_level: {self.detail_level}")
         if self.country_config is not None:
-            lines.append("- country_config: loaded")
+            lines.append(
+                "- country_config: " + self._describe_country_config()
+            )
 
         # If nothing is set yet there is no session state worth injecting.
         if not lines:
             return ""
 
         return "## SESSION MEMORY (already identified)\n" + "\n".join(lines)
+
+    def _describe_country_config(self) -> str:
+        """Render a compact description of the loaded country config.
+
+        The real resource shape (aclimate://countries) carries the
+        variables under ``climate_measures``, each with ``short_name``
+        and the ``location_climate``/``spatial_climate`` availability
+        flags. Keeping this line short matters: it goes into the system
+        prompt on every turn.
+
+        Returns:
+            "loaded; variables: prec(location+spatial), tmax(...)" when
+            measures are present, or just "loaded" otherwise.
+        """
+        # Loop: try the real key first, then older spellings defensively.
+        for key in ("climate_measures", "climate_variables", "variables", "measures"):
+            value = self.country_config.get(key)
+
+            # Skip keys that are absent or empty.
+            if not isinstance(value, list) or not value:
+                continue
+
+            parts: list = []
+
+            # Loop: render each measure as short_name plus where it
+            # exists (location = station data, spatial = raster layers).
+            for item in value[:15]:
+                # Plain strings (older shapes) are used as-is.
+                if not isinstance(item, dict):
+                    parts.append(str(item))
+                    continue
+
+                name = item.get("short_name") or item.get("name", "?")
+                formats: list = []
+
+                # Each flag marks one data format for the variable.
+                if item.get("location_climate"):
+                    formats.append("location")
+                if item.get("spatial_climate"):
+                    formats.append("spatial")
+
+                parts.append(
+                    f"{name}({'+'.join(formats)})" if formats else str(name)
+                )
+
+            return "loaded; variables: " + ", ".join(parts)
+
+        return "loaded"

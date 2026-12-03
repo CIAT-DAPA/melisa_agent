@@ -17,6 +17,7 @@ configuration in ``melisa.agent.settings`` and session state in
 ``melisa.agent.memory``.
 """
 
+import inspect
 import json
 import logging
 import re
@@ -161,6 +162,42 @@ class AClimateAgent:
             local_tools.extend(skill.local_tools())
 
         return local_tools
+
+    def _validate_mcp_call(self, tool_name: str, tool_arguments: dict):
+        """Ask every active skill to pre-validate an MCP call.
+
+        Args:
+            tool_name: Name of the server tool about to be called.
+            tool_arguments: Parsed arguments from the model.
+
+        Returns:
+            The first veto (an error-result dict) returned by a skill's
+            ``validate_mcp_call``, or ``None`` when every skill allows
+            the call. A skill that raises inside its validator is logged
+            and skipped: a validator bug must never block real calls.
+        """
+        # Loop: first skill that vetoes wins (registration order).
+        for skill in self.skills:
+            try:
+                veto = skill.validate_mcp_call(
+                    tool_name=tool_name,
+                    arguments=tool_arguments,
+                    memory=self.state,
+                )
+
+            except Exception:
+                # A broken validator is a bug in the skill, not a reason
+                # to block the user's query: log and continue.
+                logger.exception(
+                    "validate_mcp_call failed in skill '%s'", skill.name
+                )
+                continue
+
+            # A dict means this skill vetoed the call.
+            if veto is not None:
+                return veto
+
+        return None
 
     def _find_skill_for_tool(self, tool_name: str):
         """Find the active skill that owns a local tool, if any.
@@ -361,7 +398,13 @@ class AClimateAgent:
                                 tool_name=tool_name,
                                 arguments=tool_arguments,
                                 memory=self.state,
+                                session=session,
                             )
+
+                            # Async handlers (e.g. skills reading MCP
+                            # resources) return a coroutine: await it.
+                            if inspect.isawaitable(result):
+                                result = await result
 
                         except Exception as exc:
                             # A skill bug must not kill the turn: convert
@@ -374,33 +417,68 @@ class AClimateAgent:
                                 "is_error": True,
                             }
 
+                        # A local tool execution counts as progress and
+                        # is cached (local tools are idempotent: saving
+                        # the same context twice yields the same state).
+                        made_progress = True
+                        executed_calls[call_key] = result
+
                     else:
-                        logger.info(
-                            "Executing MCP tool %s with arguments %s",
-                            tool_name,
-                            tool_arguments,
+                        # Pre-flight: active skills may VETO an MCP call
+                        # whose arguments violate an invariant (e.g.
+                        # invented workspace/store). A veto is fed back
+                        # to the model as a corrective tool error and
+                        # the server is never contacted.
+                        veto = self._validate_mcp_call(
+                            tool_name, tool_arguments
                         )
 
-                        result = await execute_tool(
-                            session=session,
-                            tool_name=tool_name,
-                            tool_arguments=tool_arguments,
-                        )
+                        if veto is not None:
+                            logger.warning(
+                                "Call to %s VETOED: %s",
+                                tool_name,
+                                veto.get("error"),
+                            )
+                            result = veto
+
+                            # A veto is NEVER cached: it depends on the
+                            # session state (e.g. "config not loaded"),
+                            # not on the arguments. The correct recovery
+                            # is to fix the state and REPEAT the call, so
+                            # the repeat must re-validate instead of
+                            # being served a stale veto. Vetoed calls do
+                            # not count as progress either, so a model
+                            # that repeats without fixing the state hits
+                            # the stall guard.
+
+                        else:
+                            logger.info(
+                                "Executing MCP tool %s with arguments %s",
+                                tool_name,
+                                tool_arguments,
+                            )
+
+                            result = await execute_tool(
+                                session=session,
+                                tool_name=tool_name,
+                                tool_arguments=tool_arguments,
+                            )
+
+                            # Only a call that actually reached the
+                            # server counts as progress and is cached
+                            # for the repetition guard.
+                            made_progress = True
+                            executed_calls[call_key] = result
 
                     logger.debug("Result from %s: %s", tool_name, result)
-
-                    executed_calls[call_key] = result
-                    made_progress = True
 
                 self.memory.append(
                     {
                         "role": "tool",
                         "tool_call_id": tool_call.id,
                         "name": tool_name,
-                        "content": json.dumps(
-                            result,
-                            ensure_ascii=False,
-                            default=str,
+                        "content": self._serialize_tool_result(
+                            tool_name, result
                         ),
                     }
                 )
@@ -448,6 +526,46 @@ class AClimateAgent:
         )
 
         return fallback
+
+    def _serialize_tool_result(self, tool_name: str, result: dict) -> str:
+        """Serialize a tool result for the conversation, capped in size.
+
+        Args:
+            tool_name: Tool the result came from (for the log line).
+            result: The result dict to serialize.
+
+        Returns:
+            The JSON text of the result or, when it exceeds
+            ``settings.max_tool_result_chars``, its truncated prefix plus
+            a marker that tells the model the result was cut and how to
+            get a smaller one.
+
+        Why: one oversized result (e.g. a station search returning dozens
+        of full records) would push the system prompt out of the model's
+        context window — Ollama truncates from the top — and the agent
+        would lose its identity and instructions mid-conversation.
+        """
+        serialized = json.dumps(result, ensure_ascii=False, default=str)
+        limit = self.settings.max_tool_result_chars
+
+        # Within budget: store the result as-is.
+        if len(serialized) <= limit:
+            return serialized
+
+        logger.warning(
+            "Result from %s truncated: %s chars (limit %s)",
+            tool_name,
+            len(serialized),
+            limit,
+        )
+
+        return (
+            serialized[:limit]
+            + f'... [TRUNCATED: the tool result was too large '
+            f'({len(serialized)} chars, limit {limit}). Refine the query: '
+            f'use a more specific name, a shorter period, or '
+            f'detail="summary". Do not ask for the full result again.]'
+        )
 
     @staticmethod
     def _extract_text_tool_calls(content: str, valid_tool_names: set) -> list:

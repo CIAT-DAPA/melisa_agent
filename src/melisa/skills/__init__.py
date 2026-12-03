@@ -7,12 +7,16 @@ Each development step appends its skill here once it passes its tests.
 """
 
 from melisa.skills.base import Skill
+from melisa.skills.climatology.skill import ClimatologySkill
+from melisa.skills.country_config.skill import CountryConfigSkill
 from melisa.skills.detail_level.skill import DetailLevelSkill
 from melisa.skills.location.skill import LocationSkill
 
 ACTIVE_SKILLS: list = [
     LocationSkill(),
     DetailLevelSkill(),
+    CountryConfigSkill(),
+    ClimatologySkill(),
 ]
 
 

@@ -36,7 +36,8 @@ The agent is configured via environment variables. Copy `.env.example` to `.env`
 | `ACLIMATE_AGENT_MAX_ITERATIONS` | `15` | Agent loop iterations per user turn |
 | `ACLIMATE_AGENT_MAX_TOKENS` | `1024` | Completion token limit per LLM call |
 | `ACLIMATE_AGENT_TEMPERATURE` | `0.1` | LLM sampling temperature |
-| `ACLIMATE_AGENT_NUM_CTX` | `8192` | Ollama context window (its 2048 default truncates the prompt) |
+| `ACLIMATE_AGENT_NUM_CTX` | `8192` | Ollama context window (its 2048 default truncates the prompt; 16384+ recommended for llama3.3) |
+| `ACLIMATE_AGENT_MAX_TOOL_RESULT_CHARS` | `6000` | Max characters of one tool result kept in the conversation; larger results are truncated with a refine-your-query marker |
 | `ACLIMATE_AGENT_LOG_LEVEL` | `INFO` | Agent log level: `INFO` shows each tool call with its arguments, `DEBUG` adds full results |
 
 ## Running the app

@@ -34,6 +34,12 @@ class Settings:
         log_level: Logging level for the ``melisa`` loggers (DEBUG, INFO,
             WARNING, ...). INFO shows every tool call with its arguments;
             DEBUG adds full tool results and the per-iteration memory.
+        max_tool_result_chars: Maximum characters of ONE tool result kept
+            in the conversation. Larger results are truncated with a
+            marker telling the model to refine its query. This protects
+            the context window: an oversized result would push the system
+            prompt out of ``num_ctx`` (Ollama truncates from the top) and
+            the model would lose its identity and instructions.
     """
 
     mcp_url: str
@@ -47,6 +53,7 @@ class Settings:
     temperature: float
     num_ctx: int
     log_level: str
+    max_tool_result_chars: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -75,4 +82,7 @@ class Settings:
             temperature=float(os.getenv("ACLIMATE_AGENT_TEMPERATURE", "0.1")),
             num_ctx=int(os.getenv("ACLIMATE_AGENT_NUM_CTX", "8192")),
             log_level=os.getenv("ACLIMATE_AGENT_LOG_LEVEL", "INFO"),
+            max_tool_result_chars=int(
+                os.getenv("ACLIMATE_AGENT_MAX_TOOL_RESULT_CHARS", "6000")
+            ),
         )

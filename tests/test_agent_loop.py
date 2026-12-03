@@ -39,6 +39,7 @@ def make_settings() -> Settings:
         temperature=0.1,
         num_ctx=8192,
         log_level="INFO",
+        max_tool_result_chars=6000,
     )
 
 
@@ -271,6 +272,80 @@ def test_unknown_tool_in_text_is_not_rescued() -> None:
     print("PASS unknown tool name not rescued")
 
 
+def test_oversized_tool_result_is_truncated() -> None:
+    """A huge tool result is capped before entering the conversation.
+
+    This reproduces the Putumayo failure: a station search returning a
+    massive JSON must not be stored whole, or it would push the system
+    prompt out of the model's context window.
+    """
+
+    async def scenario() -> AClimateAgent:
+        """Run one turn whose only tool returns an oversized payload."""
+        agent = AClimateAgent(make_settings(), skills=[])
+        steps = iter(
+            [
+                ("tools", [("search_locations_by_name", {"name": "Putumayo"})]),
+                ("final", "Hay varias estaciones en Putumayo."),
+            ]
+        )
+
+        async def fake_completion(**kwargs):
+            kind, payload = next(steps)
+            if kind == "final":
+                return make_response(FakeMessage(payload, None))
+            calls = [FakeToolCall(n, json.dumps(a)) for n, a in payload]
+            return make_response(FakeMessage(None, calls))
+
+        async def fake_execute_tool(session, tool_name, tool_arguments):
+            # 200 fake station records -> far above the 6000-char cap.
+            stations = [
+                {"name": f"station_{i}", "id": i, "admin1_name": "Putumayo"}
+                for i in range(200)
+            ]
+            return {"content": [json.dumps(stations)], "is_error": False}
+
+        core_module.acompletion = fake_completion
+        core_module.execute_tool = fake_execute_tool
+
+        await agent._run_agent_loop(
+            session=None,
+            tools=[{"function": {"name": "search_locations_by_name", "description": "t"}}],
+            system_prompt={"role": "system", "content": "test"},
+        )
+        return agent
+
+    agent = asyncio.run(scenario())
+
+    tool_messages = [m for m in agent.memory if m.get("role") == "tool"]
+    assert len(tool_messages) == 1
+
+    stored = tool_messages[0]["content"]
+    # The stored content must respect the cap (plus the short marker)...
+    assert len(stored) < 6000 + 300
+    # ...and carry the refine-your-query marker for the model.
+    assert "[TRUNCATED" in stored
+    print("PASS oversized tool result truncated")
+
+
+def test_small_tool_result_is_kept_whole() -> None:
+    """Results under the cap are stored exactly as serialized."""
+    answer, executed, agent = asyncio.run(
+        run_script(
+            [
+                ("tools", [("search_locations_by_name", {"name": "CONDAGUA"})]),
+                ("final", "ok"),
+            ]
+        )
+    )
+
+    tool_messages = [m for m in agent.memory if m.get("role") == "tool"]
+    assert len(tool_messages) == 1
+    # No truncation marker on a small result.
+    assert "[TRUNCATED" not in tool_messages[0]["content"]
+    print("PASS small tool result kept whole")
+
+
 def test_malformed_arguments_survive() -> None:
     """Broken JSON args become a tool error; the turn continues."""
     answer, executed, agent = asyncio.run(
@@ -330,6 +405,8 @@ if __name__ == "__main__":
     test_prose_is_not_rescued()
     test_fenced_json_in_prose_is_rescued()
     test_unknown_tool_in_text_is_not_rescued()
+    test_oversized_tool_result_is_truncated()
+    test_small_tool_result_is_kept_whole()
     test_malformed_arguments_survive()
     test_prompt_builder_includes_memory_and_skills()
     print("\nAll agent-loop tests passed.")

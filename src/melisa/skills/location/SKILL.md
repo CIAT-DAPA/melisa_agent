@@ -4,26 +4,37 @@ Identify WHERE the user is asking about BEFORE any data lookup, classify
 the location, and persist it by calling the local tool
 `save_location_context`. Every data skill depends on this context.
 
-## When to run this skill
+## STEP 0 - Resolve the location (ALWAYS FIRST, on EVERY request)
 
-- The user names a place, station, region or coordinates for the FIRST time.
-- The user mentions a DIFFERENT place than the one shown in SESSION MEMORY.
+Before analysing ANYTHING else in the request (variables, detail level,
+dates), resolve which location it refers to:
 
-## When NOT to run it
+1. The request NAMES a location (a place name OR coordinates):
+   - SESSION MEMORY is empty -> classify it (rules below) and save it.
+   - SESSION MEMORY holds the SAME location -> reuse it: do NOT search
+     and do NOT save again.
+   - SESSION MEMORY holds a DIFFERENT location -> the user changed
+     place: classify the new one and save it (it replaces the old one).
 
-- SESSION MEMORY already shows the same location the user refers to:
-  reuse it. Do NOT search again and do NOT call save_location_context.
-- The question has no location and SESSION MEMORY has one: keep using it.
-- No location anywhere (message or memory): ask the user for one and stop.
+2. The request names NO location:
+   - SESSION MEMORY has one -> keep using it; do NOT ask.
+   - SESSION MEMORY is empty -> ask the user for a location and STOP.
+
+Only after the location is resolved do you continue with the rest of
+the request (detail level, country configuration, data queries).
 
 ## Classification rules
 
 1. The user gave COORDINATES (a lat/lon number pair, e.g. "1.28, -76.58"):
    - Do NOT call any search tool.
+   - The country is USUALLY IN THE SAME MESSAGE or earlier in the
+     conversation (e.g. "15.1, -90.3 en Guatemala" -> country=GUATEMALA):
+     READ IT FROM THERE. Never ask for something the user already said.
    - Call save_location_context with:
      location_type="coord", location_format="spatial",
-     coords=[lat, lon], country=<country, if the user said it or it is
-     clear from the conversation; otherwise omit it and ask afterwards>.
+     coords=[lat, lon] (numbers, exactly as given, never rounded),
+     country=<from the message or conversation; only omit it, and ask
+     afterwards, when it truly appears nowhere>.
 
 2. The user gave a PLACE NAME (station, town, municipality, region):
    - ALWAYS call search_locations_by_name with that name first.
