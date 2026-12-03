@@ -30,6 +30,13 @@ the request (detail level, country configuration, data queries).
    - The country is USUALLY IN THE SAME MESSAGE or earlier in the
      conversation (e.g. "15.1, -90.3 en Guatemala" -> country=GUATEMALA):
      READ IT FROM THERE. Never ask for something the user already said.
+   - PRECISION IS MANDATORY: copy every decimal digit the user wrote.
+     "15.86812, -90.34647" is saved as coords=[15.86812, -90.34647];
+     saving [15, -90] queries a point ~90 km away and is rejected.
+   - ORDER: the user may write "lat, lon" or "lon, lat". The component
+     whose absolute value is GREATER THAN 90 is necessarily the
+     LONGITUDE (latitudes only reach ±90). Example:
+     "-90.34647, 15.86812" -> lat=15.86812, lon=-90.34647.
    - Call save_location_context with:
      location_type="coord", location_format="spatial",
      coords=[lat, lon] (numbers, exactly as given, never rounded),

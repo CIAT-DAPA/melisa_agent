@@ -99,6 +99,10 @@ class ClimatologySkill(Skill):
 
         Enforced invariants for ``get_point_data_from_coordinates``:
 
+        0. The exact coordinates must be saved in memory (Location skill)
+           and the call's lat/lon must MATCH them — models have been
+           observed rounding "15.86812, -90.34647" down to "15, -90",
+           which queries a raster pixel ~90 km away from the user's point.
         1. The country configuration must be loaded in memory (it is the
            only legitimate source of workspace/store).
         2. The (workspace, store) pair must exist in that configuration.
@@ -117,6 +121,51 @@ class ClimatologySkill(Skill):
         # This skill only guards the point-data tool.
         if tool_name != "get_point_data_from_coordinates":
             return None
+
+        # Invariant 0a: the exact coordinates must have been saved by the
+        # Location skill — they are the source of truth the call is
+        # checked against (this also enforces STEP 0 for coord flows).
+        if memory.coords is None:
+            return {
+                "error": (
+                    "Rejected: no coordinates are saved in the session "
+                    "memory. FIRST call save_location_context with "
+                    "location_type='coord', location_format='spatial' and "
+                    "coords=[lat, lon] EXACTLY as the user wrote them "
+                    "(all decimals, never rounded), then retry this call."
+                ),
+                "is_error": True,
+            }
+
+        # Invariant 0b: the call's lat/lon must match the saved exact
+        # coordinates (strings are accepted, rounding is not).
+        saved_lat, saved_lon = memory.coords
+
+        try:
+            call_lat = float(arguments.get("lat"))
+            call_lon = float(arguments.get("lon"))
+
+        except (TypeError, ValueError):
+            call_lat = None
+            call_lon = None
+
+        # Non-numeric or mismatched coordinates are rejected with the
+        # exact values to copy; 1e-6 degrees (~0.1 m) is the tolerance.
+        if (
+            call_lat is None
+            or abs(call_lat - float(saved_lat)) > 1e-6
+            or abs(call_lon - float(saved_lon)) > 1e-6
+        ):
+            return {
+                "error": (
+                    f"Rejected: lat={arguments.get('lat')} "
+                    f"lon={arguments.get('lon')} do not match the exact "
+                    f"coordinates saved in the session memory. Use exactly "
+                    f"lat={saved_lat}, lon={saved_lon}. Never round or "
+                    f"truncate coordinates."
+                ),
+                "is_error": True,
+            }
 
         # Invariant 1: without the configuration there is nowhere the
         # workspace/store could legitimately have come from. The message

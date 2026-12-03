@@ -18,6 +18,53 @@ logger = logging.getLogger(__name__)
 
 # Expected location_format for each location_type, used to validate the
 # pair the model sends (spec: coord/area are spatial, sitio is location).
+def _parse_coords(value):
+    """Normalize a coordinates payload into a (lat, lon) float pair.
+
+    Models serialize the same pair in several equivalent shapes between
+    runs; all of these are accepted and coerced:
+
+    - ``[15.86812, -90.34647]``: list/tuple of two numbers;
+    - ``["15.86812", "-90.34647"]``: list/tuple of numeric strings;
+    - ``"[15.86812, -90.34647]"``: the list JSON-encoded as ONE string;
+    - ``"15.86812, -90.34647"``: a plain comma/space separated string.
+
+    Args:
+        value: The raw ``coords`` argument from the model.
+
+    Returns:
+        ``(lat, lon)`` as floats, or ``None`` when the value cannot be
+        interpreted as exactly two numbers (the caller builds the error).
+    """
+    # String forms: strip brackets, then split on comma (or whitespace).
+    if isinstance(value, str):
+        text = value.strip().strip("[]()")
+
+        # Choose the separator actually present in the text.
+        parts = text.split(",") if "," in text else text.split()
+        value = [part.strip() for part in parts if part.strip()]
+
+    # Non-sequences (None, dicts, numbers) cannot be a pair.
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+
+    numbers: list = []
+
+    # Loop: coerce each component to float, rejecting booleans (which
+    # Python would silently accept as ints) and non-numeric strings.
+    for component in value:
+        if isinstance(component, bool):
+            return None
+
+        try:
+            numbers.append(float(component))
+
+        except (TypeError, ValueError):
+            return None
+
+    return (numbers[0], numbers[1])
+
+
 EXPECTED_FORMAT = {
     "coord": "spatial",
     "sitio": "location",
@@ -159,21 +206,28 @@ class LocationSkill(Skill):
                 "is_error": True,
             }
 
-        coords = arguments.get("coords")
+        # Normalize coords: models serialize the pair in several
+        # equivalent shapes (list of numbers, list of numeric strings,
+        # '"[lat, lon]"' as one string); all of them are accepted.
+        coords = _parse_coords(arguments.get("coords"))
         locations = arguments.get("locations")
         area_name = arguments.get("area_name")
 
         # Each type requires its payload field; reject saves that would
         # leave the memory unusable for the data skills.
         if location_type == "coord":
-            # coords must be a [lat, lon] pair of numbers.
-            if (
-                not isinstance(coords, (list, tuple))
-                or len(coords) != 2
-                or not all(isinstance(c, (int, float)) for c in coords)
-            ):
+            # After normalization, coords must be a (lat, lon) pair.
+            if coords is None:
+                raw = arguments.get("coords")
+
                 return {
-                    "error": "location_type=coord requires coords=[lat, lon].",
+                    "error": (
+                        f"location_type=coord requires two numeric "
+                        f"coordinates; could not parse coords={raw!r}. "
+                        f"Example call: save_location_context("
+                        f"location_type='coord', location_format='spatial', "
+                        f"coords=[15.86812, -90.34647], country='GUATEMALA')."
+                    ),
                     "is_error": True,
                 }
 

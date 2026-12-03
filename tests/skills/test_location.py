@@ -227,6 +227,56 @@ def test_loop_routes_local_tool() -> None:
     print("PASS loop routes local tool + memory persisted")
 
 
+def test_coords_serialization_shapes() -> None:
+    """Every equivalent coords serialization is accepted and normalized.
+
+    Reproduces the observed failure: the model sent the pair as ONE
+    JSON-encoded string ('[15.86812, -90.34647]') and was rejected.
+    """
+    skill = LocationSkill()
+
+    shapes = [
+        [15.86812, -90.34647],            # list of numbers (canonical)
+        ["15.86812", "-90.34647"],        # list of numeric strings
+        "[15.86812, -90.34647]",          # the observed one-string form
+        "15.86812, -90.34647",            # plain comma-separated string
+    ]
+
+    # Loop: every shape must save the same normalized float pair.
+    for coords in shapes:
+        memory = AgentMemory()
+        result = skill.handle_tool(
+            "save_location_context",
+            {
+                "location_type": "coord",
+                "location_format": "spatial",
+                "coords": coords,
+                "country": "GUATEMALA",
+            },
+            memory,
+        )
+        assert result.get("saved") is True, coords
+        assert memory.coords == (15.86812, -90.34647), coords
+
+    # Real garbage is still rejected, with the example call to copy.
+    for bad in ("abc", [1, 2, 3], "", None, [True, False]):
+        memory = AgentMemory()
+        result = skill.handle_tool(
+            "save_location_context",
+            {
+                "location_type": "coord",
+                "location_format": "spatial",
+                "coords": bad,
+            },
+            memory,
+        )
+        assert result.get("is_error") is True, bad
+        assert "Example call" in result["error"], bad
+        assert memory.coords is None, bad
+
+    print("PASS coords serialization shapes (4 accepted, 5 rejected)")
+
+
 def test_fragment_has_resolution_procedure() -> None:
     """SKILL.md carries the mandatory STEP 0 resolution procedure."""
     fragment = LocationSkill().prompt_fragment()
@@ -274,6 +324,7 @@ if __name__ == "__main__":
     test_save_coord_and_area()
     test_invalid_saves_are_errors()
     test_loop_routes_local_tool()
+    test_coords_serialization_shapes()
     test_fragment_has_resolution_procedure()
     test_session_store()
     print("\nAll location-skill tests passed.")

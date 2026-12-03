@@ -156,8 +156,12 @@ VALID_ARGS = {
 def test_veto_without_config() -> None:
     """Without country_config in memory the call is vetoed."""
     skill = ClimatologySkill()
+    memory = AgentMemory()
+    # Coordinates saved (STEP 0 done) so the config invariant is the one
+    # exercised here.
+    memory.coords = (15.1, -90.3)
     veto = skill.validate_mcp_call(
-        "get_point_data_from_coordinates", dict(VALID_ARGS), AgentMemory()
+        "get_point_data_from_coordinates", dict(VALID_ARGS), memory
     )
 
     assert veto is not None and veto["is_error"] is True
@@ -170,6 +174,7 @@ def test_veto_invented_pair_lists_valid_ones() -> None:
     skill = ClimatologySkill()
     memory = AgentMemory()
     memory.country_config = GT_CONFIG
+    memory.coords = (15.1, -90.3)
 
     arguments = dict(VALID_ARGS)
     arguments["workspace"] = "guatemala_climate"
@@ -190,6 +195,7 @@ def test_veto_bad_climatology_dates() -> None:
     skill = ClimatologySkill()
     memory = AgentMemory()
     memory.country_config = GT_CONFIG
+    memory.coords = (15.1, -90.3)
 
     arguments = dict(VALID_ARGS)
     arguments["start_date"] = "2000-01-01"
@@ -209,6 +215,7 @@ def test_valid_call_and_other_tools_pass() -> None:
     skill = ClimatologySkill()
     memory = AgentMemory()
     memory.country_config = GT_CONFIG
+    memory.coords = (15.1, -90.3)
 
     assert skill.validate_mcp_call(
         "get_point_data_from_coordinates", dict(VALID_ARGS), memory
@@ -229,6 +236,7 @@ def test_loop_veto_blocks_server_then_allows_corrected() -> None:
     )
     agent = AClimateAgent(settings, skills=[ClimatologySkill()])
     agent.state.country_config = GT_CONFIG
+    agent.state.coords = (15.1, -90.3)
     mcp_calls: list = []
 
     class F:
@@ -338,6 +346,7 @@ def test_same_call_revalidates_after_state_fix() -> None:
     agent = AClimateAgent(
         settings, skills=[ClimatologySkill(), ConfigSetterSkill()]
     )
+    agent.state.coords = (15.1, -90.3)
     mcp_calls: list = []
 
     class F:
@@ -410,6 +419,59 @@ def test_same_call_revalidates_after_state_fix() -> None:
     print("PASS same call re-validates after state fix (no stale veto)")
 
 
+def test_veto_without_saved_coords() -> None:
+    """Without coords in memory the point call is vetoed (STEP 0)."""
+    skill = ClimatologySkill()
+    memory = AgentMemory()
+    memory.country_config = GT_CONFIG  # config loaded, coords missing
+
+    veto = skill.validate_mcp_call(
+        "get_point_data_from_coordinates", dict(VALID_ARGS), memory
+    )
+
+    assert veto is not None and veto["is_error"] is True
+    assert "save_location_context" in veto["error"]
+    print("PASS veto without saved coords")
+
+
+def test_veto_rounded_coords() -> None:
+    """Rounded lat/lon are rejected with the exact saved values.
+
+    Reproduces the observed failure: user coords 15.86812, -90.34647,
+    model call with lat='15', lon='-90'.
+    """
+    skill = ClimatologySkill()
+    memory = AgentMemory()
+    memory.country_config = GT_CONFIG
+    memory.coords = (15.86812, -90.34647)
+
+    arguments = dict(VALID_ARGS, lat="15", lon="-90")
+    veto = skill.validate_mcp_call(
+        "get_point_data_from_coordinates", arguments, memory
+    )
+
+    assert veto is not None and veto["is_error"] is True
+    assert "lat=15.86812" in veto["error"]
+    assert "lon=-90.34647" in veto["error"]
+    assert "Never round" in veto["error"]
+    print("PASS veto rounded coords (exact values in message)")
+
+
+def test_exact_coords_pass_even_as_strings() -> None:
+    """Exact coordinates pass the guard, string-typed included."""
+    skill = ClimatologySkill()
+    memory = AgentMemory()
+    memory.country_config = GT_CONFIG
+    memory.coords = (15.86812, -90.34647)
+
+    arguments = dict(VALID_ARGS, lat="15.86812", lon="-90.34647")
+
+    assert skill.validate_mcp_call(
+        "get_point_data_from_coordinates", arguments, memory
+    ) is None
+    print("PASS exact coords pass (strings accepted)")
+
+
 if __name__ == "__main__":
     # Each test is independent; run them all and fail loudly on error.
     test_fragment_loads_and_is_injected()
@@ -422,4 +484,7 @@ if __name__ == "__main__":
     test_valid_call_and_other_tools_pass()
     test_loop_veto_blocks_server_then_allows_corrected()
     test_same_call_revalidates_after_state_fix()
+    test_veto_without_saved_coords()
+    test_veto_rounded_coords()
+    test_exact_coords_pass_even_as_strings()
     print("\nAll climatology tests passed.")
