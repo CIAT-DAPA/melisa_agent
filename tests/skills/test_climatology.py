@@ -85,8 +85,9 @@ def test_base_prompt_migrated() -> None:
     # ...replaced by the new optional server-side filters.
     assert "indicator_id" in base
 
-    # The coord section now points to the config-provided layer params.
-    assert "spatial_climate_conf" in base
+    # The coord guidance now lives in the data skills; the base prompt
+    # only keeps the routing rule that layer params come from the config.
+    assert "configuracion" in base and "nunca se inventan" in base
     print("PASS base prompt migrated to the updated server")
 
 

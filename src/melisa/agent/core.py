@@ -21,6 +21,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from typing import Any, Optional
 
 from litellm import acompletion
@@ -250,11 +251,24 @@ class AClimateAgent:
             tool.get("function", {}).get("name") for tool in tools
         }
 
+        # Parameter schema per tool, used to auto-correct an argument the
+        # model renamed (e.g. 'location_name' instead of 'name').
+        tool_schemas = {
+            tool.get("function", {}).get("name"): tool.get("function", {}).get(
+                "parameters", {}
+            )
+            for tool in tools
+        }
+
         # Loop: one iteration == one LLM call. Tool calls inside a single
         # response are all executed within the same iteration.
         for iteration in range(1, self.settings.max_iterations + 1):
             logger.debug("Agent iteration %s", iteration)
             logger.debug("Memory: %s", self.memory)
+
+            # Time the LLM call: anomalous latencies (e.g. a model
+            # generating a very long give-up answer) show up in the log.
+            llm_started = time.monotonic()
 
             response = await acompletion(
                 model=self.settings.model,
@@ -267,6 +281,12 @@ class AClimateAgent:
                 max_tokens=self.settings.max_tokens,
                 temperature=self.settings.temperature,
                 num_ctx=self.settings.num_ctx,
+            )
+
+            logger.debug(
+                "LLM call for iteration %s took %.1fs",
+                iteration,
+                time.monotonic() - llm_started,
             )
 
             message = response.choices[0].message
@@ -296,6 +316,15 @@ class AClimateAgent:
             if not tool_calls:
                 final_content = message.content or (
                     "It was not possible to generate a response for the query."
+                )
+
+                # Log how the turn ended and WHAT was answered: without
+                # this, a model that gives up with an apology instead of
+                # calling tools leaves no trace in the log.
+                logger.info(
+                    "Turn ended at iteration %s with a final answer: %s",
+                    iteration,
+                    final_content[:500],
                 )
 
                 self.memory.append(
@@ -355,6 +384,15 @@ class AClimateAgent:
                         }
                     )
                     continue
+
+                # Schema-driven normalization: fix the one-missing /
+                # one-unknown argument rename case before validation,
+                # caching and execution all see the arguments.
+                tool_arguments = self._normalize_tool_arguments(
+                    tool_name,
+                    tool_arguments,
+                    tool_schemas.get(tool_name),
+                )
 
                 call_key = self._build_call_key(tool_name, tool_arguments)
 
@@ -498,6 +536,12 @@ class AClimateAgent:
                 )
 
                 if stalled_iterations >= 2:
+                    logger.warning(
+                        "Turn ended at iteration %s: stalled (no new "
+                        "tool calls in 2 consecutive iterations)",
+                        iteration,
+                    )
+
                     stalled = (
                         "No fue posible avanzar: el agente repitio las mismas consultas "
                         "sin obtener informacion nueva. Por favor reformula la pregunta "
@@ -512,6 +556,11 @@ class AClimateAgent:
                     )
 
                     return stalled
+
+        logger.warning(
+            "Turn ended: max iterations (%s) reached without a final answer",
+            self.settings.max_iterations,
+        )
 
         fallback = (
             "It was not possible to complete the request within the maximum "
@@ -562,9 +611,11 @@ class AClimateAgent:
         return (
             serialized[:limit]
             + f'... [TRUNCATED: the tool result was too large '
-            f'({len(serialized)} chars, limit {limit}). Refine the query: '
-            f'use a more specific name, a shorter period, or '
-            f'detail="summary". Do not ask for the full result again.]'
+            f'({len(serialized)} chars, limit {limit}). Retry YOURSELF '
+            f'now with less data: detail="summary", a coarser temporality '
+            f'(monthly instead of daily) or a shorter period. NEVER ask '
+            f'the user to refine the query, and never mention internal '
+            f'parameters to the user.]'
         )
 
     @staticmethod
@@ -635,6 +686,64 @@ class AClimateAgent:
             rescued.append(_RescuedToolCall(name=name, arguments=arguments))
 
         return rescued
+
+    @staticmethod
+    def _normalize_tool_arguments(
+        tool_name: str,
+        arguments: dict,
+        schema,
+    ) -> dict:
+        """Auto-correct ONE renamed argument using the tool's own schema.
+
+        Models occasionally rename a parameter between runs (observed:
+        'location_name' instead of 'name', 'country_id' instead of
+        'country'). Instead of maintaining per-tool alias tables, the
+        tool's published schema is compared against the call: when
+        EXACTLY ONE required parameter is missing and EXACTLY ONE unknown
+        key is present, the unknown key is renamed to the missing one.
+
+        Any other mismatch (several missing, several unknown, nothing
+        missing) is left untouched, so the server reports its real error
+        and nothing ambiguous is ever "guessed".
+
+        Args:
+            tool_name: Tool being called (for the log line).
+            arguments: Parsed arguments from the model.
+            schema: The tool's JSON schema ({"properties", "required"}),
+                or ``None``/empty when unknown.
+
+        Returns:
+            The (possibly fixed) arguments dict.
+        """
+        # Without a schema there is nothing to compare against.
+        if not isinstance(schema, dict):
+            return arguments
+
+        properties = set(schema.get("properties") or {})
+
+        # An empty declared parameter set means nothing to normalize.
+        if not properties:
+            return arguments
+
+        required = schema.get("required") or []
+        missing = [key for key in required if key not in arguments]
+        unknown = [key for key in arguments if key not in properties]
+
+        # Only the unambiguous case is corrected: one hole, one stray.
+        if len(missing) == 1 and len(unknown) == 1:
+            fixed = dict(arguments)
+            fixed[missing[0]] = fixed.pop(unknown[0])
+
+            logger.info(
+                "Normalized argument '%s' -> '%s' for %s",
+                unknown[0],
+                missing[0],
+                tool_name,
+            )
+
+            return fixed
+
+        return arguments
 
     @staticmethod
     def _build_call_key(tool_name: str, tool_arguments: dict) -> str:

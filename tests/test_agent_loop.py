@@ -139,12 +139,18 @@ async def run_script(script: list) -> tuple:
     # The rescue parser only accepts names of REAL tools, so the loop
     # receives the definitions of every tool used by the test scripts.
     tool_defs = [
-        {"function": {"name": name, "description": "test tool"}}
-        for name in (
-            "search_locations_by_name",
-            "get_available_climate_daily_date_ranges",
-            "get_daily_climate",
-        )
+        {
+            "function": {
+                "name": "search_locations_by_name",
+                "description": "test tool",
+                "parameters": {
+                    "properties": {"name": {"type": "string"}},
+                    "required": ["name"],
+                },
+            }
+        },
+        {"function": {"name": "get_available_climate_daily_date_ranges", "description": "test tool"}},
+        {"function": {"name": "get_daily_climate", "description": "test tool"}},
     ]
 
     answer = await agent._run_agent_loop(
@@ -346,6 +352,55 @@ def test_small_tool_result_is_kept_whole() -> None:
     print("PASS small tool result kept whole")
 
 
+def test_schema_argument_normalization() -> None:
+    """A renamed argument is fixed from the tool's schema (1+1 rule).
+
+    Reproduces the observed failure: the model called
+    search_locations_by_name with 'location_name' instead of 'name'.
+    """
+    normalize = AClimateAgent._normalize_tool_arguments
+
+    schema = {
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+    }
+
+    # The observed rename is corrected...
+    fixed = normalize("search_locations_by_name", {"location_name": "Salama"}, schema)
+    assert fixed == {"name": "Salama"}
+
+    # ...a canonical call is untouched...
+    assert normalize("t", {"name": "Salama"}, schema) == {"name": "Salama"}
+
+    # ...ambiguous cases are untouched (two unknowns, or nothing missing)...
+    two_unknown = {"location_name": "a", "place": "b"}
+    assert normalize("t", dict(two_unknown), schema) == two_unknown
+    extra_key = {"name": "a", "verbose": True}
+    assert normalize("t", dict(extra_key), schema) == extra_key
+
+    # ...and a missing/empty schema is a no-op.
+    assert normalize("t", {"x": 1}, None) == {"x": 1}
+    assert normalize("t", {"x": 1}, {}) == {"x": 1}
+    print("PASS schema argument normalization")
+
+
+def test_loop_applies_normalization_before_server() -> None:
+    """The loop sends the FIXED arguments to the (fake) MCP server."""
+    answer, executed, _ = asyncio.run(
+        run_script(
+            [
+                ("tools", [("search_locations_by_name", {"location_name": "Salama"})]),
+                ("final", "found"),
+            ],
+        )
+    )
+
+    # run_script's tool defs for this tool carry the real schema, so the
+    # call must arrive at the server already renamed.
+    assert executed == [("search_locations_by_name", {"name": "Salama"})]
+    print("PASS loop applies normalization before the server")
+
+
 def test_malformed_arguments_survive() -> None:
     """Broken JSON args become a tool error; the turn continues."""
     answer, executed, agent = asyncio.run(
@@ -365,6 +420,71 @@ def test_malformed_arguments_survive() -> None:
     tool_messages = [m for m in agent.memory if m.get("role") == "tool"]
     assert any("invalid arguments" in m["content"] for m in tool_messages)
     print("PASS malformed arguments")
+
+
+def test_loop_exit_reasons_are_logged() -> None:
+    """Every way a turn ends leaves an explicit trace in the log.
+
+    Reproduces the observed blind spot: the model gave up with an
+    apology ("Lo siento, no tengo informacion sobre Salama") and the log
+    showed nothing between the iteration start and the next turn.
+    """
+    import logging
+
+    class ListHandler(logging.Handler):
+        """Collects formatted log messages into a list."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.lines: list = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.lines.append(record.getMessage())
+
+    handler = ListHandler()
+    core_logger = logging.getLogger("melisa.agent.core")
+    core_logger.addHandler(handler)
+    old_level = core_logger.level
+    core_logger.setLevel(logging.DEBUG)
+
+    try:
+        # 1) Normal exit: the final answer text must be in the log.
+        asyncio.run(
+            run_script(
+                [
+                    ("tools", [("search_locations_by_name", {"name": "Salama"})]),
+                    ("final", "Lo siento, no tengo informacion sobre Salama."),
+                ]
+            )
+        )
+
+        joined = "\n".join(handler.lines)
+        assert "Turn ended at iteration 2 with a final answer" in joined
+        assert "Lo siento, no tengo informacion sobre Salama." in joined
+        # The LLM latency must be measured per iteration.
+        assert "LLM call for iteration 1 took" in joined
+
+        # 2) Stall exit: the abort reason must be in the log too.
+        handler.lines.clear()
+        asyncio.run(
+            run_script(
+                [
+                    ("tools", [("get_daily_climate", {"location_id": 4})]),
+                    ("tools", [("get_daily_climate", {"location_id": 4})]),
+                    ("tools", [("get_daily_climate", {"location_id": 4})]),
+                    ("final", "never reached"),
+                ]
+            )
+        )
+
+        joined = "\n".join(handler.lines)
+        assert "stalled (no new tool calls" in joined
+
+    finally:
+        core_logger.removeHandler(handler)
+        core_logger.setLevel(old_level)
+
+    print("PASS loop exit reasons are logged")
 
 
 def test_prompt_builder_includes_memory_and_skills() -> None:
@@ -407,6 +527,9 @@ if __name__ == "__main__":
     test_unknown_tool_in_text_is_not_rescued()
     test_oversized_tool_result_is_truncated()
     test_small_tool_result_is_kept_whole()
+    test_schema_argument_normalization()
+    test_loop_applies_normalization_before_server()
     test_malformed_arguments_survive()
+    test_loop_exit_reasons_are_logged()
     test_prompt_builder_includes_memory_and_skills()
     print("\nAll agent-loop tests passed.")

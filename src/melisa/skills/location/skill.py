@@ -5,6 +5,7 @@ local tool ``save_location_context`` that validates the classification
 and writes it into the session's ``AgentMemory``.
 """
 
+import json
 import logging
 
 from melisa.agent.memory import (
@@ -64,6 +65,65 @@ def _parse_coords(value):
 
     return (numbers[0], numbers[1])
 
+
+def _parse_locations(value):
+    """Normalize a station-matches payload into a list of dicts.
+
+    Models serialize the matches in two equivalent shapes between runs:
+
+    - ``[{"id": 188, "name": "Salama", ...}]``: a real JSON array;
+    - ``'[{"id": 188, ...}]'``: the SAME array encoded as ONE string.
+
+    The string form is dangerous without this parsing: ``list()`` over a
+    string yields its CHARACTERS, which poisons the memory with entries
+    the station guard cannot verify (observed: invented location_ids
+    passed unvetoed afterwards).
+
+    Args:
+        value: The raw ``locations`` argument from the model.
+
+    Returns:
+        A non-empty list of dicts that each carry an ``id``, or ``None``
+        when the value cannot be interpreted as station matches (the
+        caller builds the corrective error).
+    """
+    # String form: decode the JSON array it should contain.
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+
+        except json.JSONDecodeError:
+            return None
+
+    # A single match sent as a bare object is accepted and wrapped.
+    if isinstance(value, dict):
+        value = [value]
+
+    # Anything but a non-empty list cannot be a set of matches.
+    if not isinstance(value, list) or not value:
+        return None
+
+    # Loop: every entry must be a dict with a usable id, otherwise the
+    # station guard could not verify location_ids against it.
+    for entry in value:
+        if not isinstance(entry, dict) or entry.get("id") is None:
+            return None
+
+    return value
+
+
+# MCP tools keyed by location_id: every one of them requires the station
+# to have been resolved and saved by this skill first.
+STATION_TOOLS = (
+    "get_daily_climate",
+    "get_monthly_climate",
+    "get_climatology",
+    "get_indicator_history",
+    "get_available_climate_daily_date_ranges",
+    "get_available_climate_monthly_date_ranges",
+    "get_available_climate_climatology_date_ranges",
+    "get_available_indicator_date_ranges",
+)
 
 EXPECTED_FORMAT = {
     "coord": "spatial",
@@ -210,7 +270,10 @@ class LocationSkill(Skill):
         # equivalent shapes (list of numbers, list of numeric strings,
         # '"[lat, lon]"' as one string); all of them are accepted.
         coords = _parse_coords(arguments.get("coords"))
-        locations = arguments.get("locations")
+        # Normalize locations too: a JSON-string payload must become a
+        # real list of dicts BEFORE it reaches the memory, or the
+        # station guard is left with unverifiable entries.
+        locations = _parse_locations(arguments.get("locations"))
         area_name = arguments.get("area_name")
 
         # Each type requires its payload field; reject saves that would
@@ -234,8 +297,10 @@ class LocationSkill(Skill):
         if location_type == "sitio" and not locations:
             return {
                 "error": (
-                    "location_type=sitio requires the 'locations' matches "
-                    "from search_locations_by_name."
+                    "location_type=sitio requires 'locations': the matches "
+                    "EXACTLY as returned by search_locations_by_name (a "
+                    "list of objects, each with its 'id'). Copy them from "
+                    "that tool's result; do not reformat or invent them."
                 ),
                 "is_error": True,
             }
@@ -278,3 +343,104 @@ class LocationSkill(Skill):
             )
 
         return result
+
+    def validate_mcp_call(
+        self,
+        tool_name: str,
+        arguments: dict,
+        memory: AgentMemory,
+    ):
+        """Veto station-data calls whose location_id was not resolved.
+
+        Models have been observed INVENTING a location_id (e.g. '12345')
+        instead of searching and saving the station first; the server
+        answers such ids with an empty payload instead of an error, so
+        the agent would wrongly report "no data". This guard enforces
+        that every station tool is called with an id present in the
+        session memory's saved matches.
+
+        Args:
+            tool_name: MCP tool about to be called.
+            arguments: Parsed arguments from the model.
+            memory: Session memory (read-only).
+
+        Returns:
+            ``None`` to allow, or an error-result dict with a corrective
+            message (the valid saved stations, or the resolution steps).
+        """
+        # Only the station tools (those keyed by location_id) are guarded.
+        if tool_name not in STATION_TOOLS:
+            return None
+
+        # Invariant 1: a station context must exist before station data
+        # can be requested (STEP 0 of this skill, enforced in code).
+        if not memory.locations:
+            return {
+                "error": (
+                    "Rejected: no station is saved in the session memory "
+                    "yet, so the location_id cannot be verified. Resolve "
+                    "it YOURSELF now, in this same turn: 1) call "
+                    "search_locations_by_name(name='<place name>'); "
+                    "2) call save_location_context with the matches; "
+                    "3) query the data again with a real id from those "
+                    "matches, choosing the temporality and detail the "
+                    "question needs (see the data skills). Never give up "
+                    "or apologize to the user without SEARCHING first: "
+                    "this error does not mean the place is unknown."
+                ),
+                "is_error": True,
+            }
+
+        # Collect the ids of the saved matches, normalized to strings so
+        # '188' and 188 compare equal.
+        valid: dict = {}
+
+        # Loop: each saved match contributes its id and name.
+        for entry in memory.locations:
+            # Skip malformed entries defensively.
+            if isinstance(entry, dict) and entry.get("id") is not None:
+                valid[str(entry["id"])] = entry.get("name", "?")
+
+        # Defense in depth: saved entries that carry NO verifiable id
+        # (e.g. a poisoned save that slipped through) must behave like
+        # an empty memory, never like a free pass.
+        if not valid:
+            return {
+                "error": (
+                    "Rejected: the stations saved in the session memory "
+                    "carry no usable ids, so the location_id cannot be "
+                    "verified. Resolve it YOURSELF now, in this same "
+                    "turn: 1) call search_locations_by_name(name='<place "
+                    "name>'); 2) call save_location_context passing the "
+                    "matches EXACTLY as that tool returned them; 3) query "
+                    "the data again with a real id from those matches."
+                ),
+                "is_error": True,
+            }
+
+        requested = str(arguments.get("location_id"))
+
+        # Invariant 2: the id must belong to one of the saved matches.
+        if requested not in valid:
+            options = ", ".join(
+                f"{name} (id={id_})" for id_, name in valid.items()
+            )
+            # Concrete example built from the FIRST saved station, so
+            # the model can copy it instead of giving up.
+            first_id, first_name = next(iter(valid.items()))
+
+            return {
+                "error": (
+                    f"Rejected: location_id={arguments.get('location_id')} "
+                    f"is not one of the stations saved in the session "
+                    f"memory — do not invent ids. Saved stations: "
+                    f"{options}. Repeat the SAME call NOW, in this same "
+                    f"turn, replacing only the location_id (e.g. "
+                    f"location_id={first_id} for {first_name}). Never "
+                    f"give up or apologize to the user: the data exists "
+                    f"under that id."
+                ),
+                "is_error": True,
+            }
+
+        return None

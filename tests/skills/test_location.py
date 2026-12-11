@@ -277,6 +277,167 @@ def test_coords_serialization_shapes() -> None:
     print("PASS coords serialization shapes (4 accepted, 5 rejected)")
 
 
+def test_station_guard() -> None:
+    """Station tools require a saved, matching location_id.
+
+    Reproduces the observed failure: the model invented location_id
+    '12345' for get_daily_climate without ever searching or saving the
+    station; the server answered an empty payload instead of an error.
+    """
+    skill = LocationSkill()
+
+    # 1) No station saved -> veto with the resolution steps.
+    veto = skill.validate_mcp_call(
+        "get_daily_climate", {"location_id": "12345"}, AgentMemory()
+    )
+    assert veto is not None and veto["is_error"] is True
+    assert "search_locations_by_name" in veto["error"]
+    # The message must NOT order a literal retry of the same call (the
+    # model was observed repeating daily+raw for a full year because of
+    # it), and it must be positive-imperative: observed give-up ("Lo
+    # siento, no tengo informacion sobre Salama") came right after a
+    # version that ended with a negation.
+    assert "retry this call" not in veto["error"]
+    assert "Resolve it YOURSELF now" in veto["error"]
+    assert "Never give up or apologize" in veto["error"]
+
+    # 2) Station saved, invented id -> veto listing the valid stations.
+    memory = AgentMemory()
+    memory.locations = [{"name": "Salama", "id": 188, "country": "GUATEMALA"}]
+
+    veto = skill.validate_mcp_call(
+        "get_daily_climate", {"location_id": "12345"}, memory
+    )
+    assert veto is not None and veto["is_error"] is True
+    assert "do not invent ids" in veto["error"]
+    assert "Salama (id=188)" in veto["error"]
+    # The message must order the corrected retry with a copyable example
+    # and forbid giving up (observed: "Lo siento, no tengo acceso..."
+    # right after this veto, instead of repeating with id=188).
+    assert "Repeat the SAME call NOW" in veto["error"]
+    assert "location_id=188" in veto["error"]
+    assert "Never give up or apologize" in veto["error"]
+
+    # 3) A saved id passes, whether sent as string or integer.
+    for location_id in ("188", 188):
+        assert skill.validate_mcp_call(
+            "get_daily_climate", {"location_id": location_id}, memory
+        ) is None
+
+    # 4) Range and indicator tools are guarded the same way...
+    veto = skill.validate_mcp_call(
+        "get_indicator_history", {"location_id": 999}, memory
+    )
+    assert veto is not None and veto["is_error"] is True
+
+    # ...while non-station tools are never vetoed by this skill.
+    assert skill.validate_mcp_call(
+        "search_locations_by_name", {"name": "Salama"}, AgentMemory()
+    ) is None
+    assert skill.validate_mcp_call(
+        "get_point_data_from_coordinates", {"lat": 1}, AgentMemory()
+    ) is None
+    print("PASS station guard (no save / invented id / valid id / scope)")
+
+
+def test_locations_serialization_shapes() -> None:
+    """'locations' sent as a JSON STRING is parsed into real dicts.
+
+    Reproduces the observed failure: the model sent locations as one
+    JSON-encoded string; list() over it stored its CHARACTERS, and the
+    station guard, finding no verifiable ids, let invented location_ids
+    ('Salama', '12345') reach the server unvetoed.
+    """
+    skill = LocationSkill()
+    payload = (
+        '[{"id": 188, "name": "Salama", "country_name": "GUATEMALA"}]'
+    )
+
+    memory = AgentMemory()
+    result = skill.handle_tool(
+        "save_location_context",
+        {
+            "location_type": "sitio",
+            "location_format": "location",
+            "country": "GUATEMALA",
+            "locations": payload,
+        },
+        memory,
+    )
+
+    # The save succeeds and the memory holds REAL dicts, not characters.
+    assert result.get("saved") is True
+    assert memory.locations == [
+        {"id": 188, "name": "Salama", "country_name": "GUATEMALA"}
+    ]
+
+    # The prompt summary must expose the id the data tools need: the
+    # model was observed inventing "ID de Salama" on the first call of
+    # a new turn because only the name reached the prompt.
+    assert "Salama (id=188)" in memory.to_prompt_summary()
+
+    # ...so the guard vetoes invented ids and allows the real one.
+    veto = skill.validate_mcp_call(
+        "get_daily_climate", {"location_id": "12345"}, memory
+    )
+    assert veto is not None and "Salama (id=188)" in veto["error"]
+    assert skill.validate_mcp_call(
+        "get_daily_climate", {"location_id": 188}, memory
+    ) is None
+
+    # A garbage string is rejected and the memory stays untouched.
+    memory2 = AgentMemory()
+    result = skill.handle_tool(
+        "save_location_context",
+        {
+            "location_type": "sitio",
+            "location_format": "location",
+            "locations": "Salama y alrededores",
+        },
+        memory2,
+    )
+    assert result["is_error"] is True
+    assert "search_locations_by_name" in result["error"]
+    assert memory2.locations == []
+
+    # A single match sent as a bare object is wrapped into a list.
+    memory3 = AgentMemory()
+    result = skill.handle_tool(
+        "save_location_context",
+        {
+            "location_type": "sitio",
+            "location_format": "location",
+            "locations": {"id": 188, "name": "Salama"},
+        },
+        memory3,
+    )
+    assert result.get("saved") is True
+    assert memory3.locations == [{"id": 188, "name": "Salama"}]
+    print("PASS locations serialization shapes")
+
+
+def test_station_guard_with_poisoned_memory() -> None:
+    """Saved entries without usable ids veto instead of passing all.
+
+    Defense in depth: if a poisoned save ever slips into the memory
+    (e.g. a list of characters), the guard must behave like an empty
+    memory — the observed bug let EVERY location_id through.
+    """
+    skill = LocationSkill()
+    memory = AgentMemory()
+    # Simulate the poisoned state observed in the log: characters.
+    memory.locations = list('[{"id": 188}]')
+
+    veto = skill.validate_mcp_call(
+        "get_daily_climate", {"location_id": "12345"}, memory
+    )
+
+    assert veto is not None and veto["is_error"] is True
+    assert "no usable ids" in veto["error"]
+    assert "search_locations_by_name" in veto["error"]
+    print("PASS station guard with poisoned memory")
+
+
 def test_fragment_has_resolution_procedure() -> None:
     """SKILL.md carries the mandatory STEP 0 resolution procedure."""
     fragment = LocationSkill().prompt_fragment()
@@ -325,6 +486,9 @@ if __name__ == "__main__":
     test_invalid_saves_are_errors()
     test_loop_routes_local_tool()
     test_coords_serialization_shapes()
+    test_station_guard()
+    test_locations_serialization_shapes()
+    test_station_guard_with_poisoned_memory()
     test_fragment_has_resolution_procedure()
     test_session_store()
     print("\nAll location-skill tests passed.")

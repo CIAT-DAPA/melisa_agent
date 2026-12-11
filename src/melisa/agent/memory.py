@@ -86,11 +86,12 @@ class AgentMemory:
         if self.coords is not None:
             lines.append(f"- coords: {self.coords[0]}, {self.coords[1]}")
         if self.locations:
-            # Loop: list only name/id of each stored station match to keep
-            # the summary compact even when the search returned many rows.
+            # Loop: list name AND id of each stored station match. The id
+            # is what the data tools take as location_id: without it in
+            # the prompt the model invents placeholders ("ID de Salama")
+            # on the first call of every new turn.
             stations = ", ".join(
-                str(loc.get("name", loc)) if isinstance(loc, dict) else str(loc)
-                for loc in self.locations
+                self._describe_station(loc) for loc in self.locations
             )
             lines.append(f"- locations: {stations}")
         if self.area_name is not None:
@@ -107,6 +108,30 @@ class AgentMemory:
             return ""
 
         return "## SESSION MEMORY (already identified)\n" + "\n".join(lines)
+
+    @staticmethod
+    def _describe_station(loc: Any) -> str:
+        """Render one saved station match as "Name (id=N)".
+
+        Args:
+            loc: One entry of ``locations`` (normally a dict from
+                search_locations_by_name).
+
+        Returns:
+            "Salama (id=188)" for a complete entry, the name alone when
+            the id is missing, or ``str(loc)`` for non-dict entries.
+        """
+        # Non-dict entries (defensive) are rendered as-is.
+        if not isinstance(loc, dict):
+            return str(loc)
+
+        name = loc.get("name", "?")
+
+        # The id only appears when present: "Name (id=N)".
+        if loc.get("id") is not None:
+            return f"{name} (id={loc['id']})"
+
+        return str(name)
 
     def _describe_country_config(self) -> str:
         """Render a compact description of the loaded country config.

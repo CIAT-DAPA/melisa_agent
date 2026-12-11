@@ -44,7 +44,8 @@ the request (detail level, country configuration, data queries).
      afterwards, when it truly appears nowhere>.
 
 2. The user gave a PLACE NAME (station, town, municipality, region):
-   - ALWAYS call search_locations_by_name with that name first.
+   - ALWAYS call search_locations_by_name FIRST, with the exact
+     argument name: search_locations_by_name(name='Salama').
    - If it returns one or more matches: the location is a STATION SITE.
      Call save_location_context with:
      location_type="sitio", location_format="location",
