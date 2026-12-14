@@ -35,8 +35,15 @@ SERVER_TOOLS = {
     "list_admin_area_layers",
     "find_admin_area",
     "get_point_data_from_coordinates",
+    "get_polygon_climate_stats",
+    "get_polygon_climate_map",
 }
-LOCAL_TOOLS = {"save_location_context", "save_detail_level", "load_country_config"}
+LOCAL_TOOLS = {
+    "save_location_context",
+    "save_detail_level",
+    "load_country_config",
+    "save_area_context",
+}
 
 # Country configuration shaped like the real resource, with one layer
 # per temporality for precipitation.

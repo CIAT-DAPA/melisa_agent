@@ -70,9 +70,9 @@ climatology (see the Climatology skill), not historical data.
 4. One call per variable; reuse results already obtained this turn.
 
 ### area (region)
-Spatial extraction over a polygon is NOT available yet. Explain the
-limitation and offer the historical data of stations inside the region
-(station flow), or ask the user to pick a station.
+Handled by the Spatial Analysis skill: resolve the area, then call
+get_polygon_climate_stats with the matching workspace/store and the
+period in YYYY-MM-DD dates (temporality monthly by default).
 
 ## Answering
 

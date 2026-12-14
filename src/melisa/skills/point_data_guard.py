@@ -1,8 +1,10 @@
-"""Shared pre-flight guard for ``get_point_data_from_coordinates``.
+"""Shared pre-flight guard for raster-layer MCP calls.
 
-Both data skills (Climatology and Historical Data) query raster layers
-through the same MCP tool, and both need the same invariants enforced in
-code — every one of them traced back to an observed real failure:
+The data skills (Climatology, Historical Data) query raster layers
+through ``get_point_data_from_coordinates``, and the Spatial Analysis
+skill through ``get_polygon_climate_stats``/``get_polygon_climate_map``;
+all of them need the same invariants enforced in code — every one of
+them traced back to an observed real failure:
 
 0a. The exact coordinates must be saved in memory (Location skill) —
     enforces STEP 0 for coordinate flows.
@@ -80,62 +82,29 @@ def collect_layer_pairs(country_config: dict) -> dict:
     return pairs
 
 
-def validate_point_data_call(arguments: dict, memory: AgentMemory):
-    """Validate one ``get_point_data_from_coordinates`` call.
+def validate_layer_call(
+    arguments: dict,
+    memory: AgentMemory,
+    require_end_date: bool = True,
+):
+    """Validate the layer-related arguments of a raster MCP call.
+
+    Enforces invariants 1-4 (configuration loaded, workspace/store pair
+    published, pair temporality matching the call, date formats per
+    temporality) shared by the point and polygon raster tools.
 
     Args:
         arguments: Parsed arguments from the model.
         memory: Session memory (read-only).
+        require_end_date: ``True`` for tools whose schema requires
+            ``end_date`` (point data); ``False`` for tools where it is
+            optional (polygon tools) — a missing end_date then skips its
+            format check instead of vetoing.
 
     Returns:
         ``None`` to allow the call, or an error-result dict (with
         ``is_error: True`` and a corrective message) to veto it.
     """
-    # Invariant 0a: the exact coordinates must have been saved by the
-    # Location skill — they are the source of truth the call is checked
-    # against (this also enforces STEP 0 for coordinate flows).
-    if memory.coords is None:
-        return {
-            "error": (
-                "Rejected: no coordinates are saved in the session "
-                "memory. FIRST call save_location_context with "
-                "location_type='coord', location_format='spatial' and "
-                "coords=[lat, lon] EXACTLY as the user wrote them "
-                "(all decimals, never rounded), then retry this call."
-            ),
-            "is_error": True,
-        }
-
-    # Invariant 0b: the call's lat/lon must match the saved exact
-    # coordinates (strings are accepted, rounding is not).
-    saved_lat, saved_lon = memory.coords
-
-    try:
-        call_lat = float(arguments.get("lat"))
-        call_lon = float(arguments.get("lon"))
-
-    except (TypeError, ValueError):
-        call_lat = None
-        call_lon = None
-
-    # Non-numeric or mismatched coordinates are rejected with the exact
-    # values to copy; 1e-6 degrees (~0.1 m) is the tolerance.
-    if (
-        call_lat is None
-        or abs(call_lat - float(saved_lat)) > 1e-6
-        or abs(call_lon - float(saved_lon)) > 1e-6
-    ):
-        return {
-            "error": (
-                f"Rejected: lat={arguments.get('lat')} "
-                f"lon={arguments.get('lon')} do not match the exact "
-                f"coordinates saved in the session memory. Use exactly "
-                f"lat={saved_lat}, lon={saved_lon}. Never round or "
-                f"truncate coordinates."
-            ),
-            "is_error": True,
-        }
-
     # Invariant 1: without the configuration there is nowhere the
     # workspace/store could legitimately have come from. The message
     # includes the exact call to make — with the country from memory
@@ -193,13 +162,20 @@ def validate_point_data_call(arguments: dict, memory: AgentMemory):
         }
 
     start = str(arguments.get("start_date", ""))
-    end = str(arguments.get("end_date", ""))
+    end_raw = arguments.get("end_date")
+    end = "" if end_raw is None else str(end_raw)
+
+    # An optional end_date that was not sent is only checked when the
+    # tool's schema requires it (the server applies its own default).
+    check_end = require_end_date or end_raw is not None
 
     # Invariant 4a: climatology dates are months in MM format.
     if temporality == "climatology":
-        # Both bounds must be MM months; anything else (e.g. a
+        # Both sent bounds must be MM months; anything else (e.g. a
         # YYYY-MM-DD date) is the documented 422 failure.
-        if not MONTH_PATTERN.match(start) or not MONTH_PATTERN.match(end):
+        if not MONTH_PATTERN.match(start) or (
+            check_end and not MONTH_PATTERN.match(end)
+        ):
             return {
                 "error": (
                     "Rejected: with temporality='climatology' the "
@@ -212,8 +188,10 @@ def validate_point_data_call(arguments: dict, memory: AgentMemory):
 
     # Invariant 4b: daily/monthly series take calendar dates.
     if temporality in ("daily", "monthly"):
-        # Both bounds must be YYYY-MM-DD dates.
-        if not DATE_PATTERN.match(start) or not DATE_PATTERN.match(end):
+        # Both sent bounds must be YYYY-MM-DD dates.
+        if not DATE_PATTERN.match(start) or (
+            check_end and not DATE_PATTERN.match(end)
+        ):
             return {
                 "error": (
                     f"Rejected: with temporality='{temporality}' the "
@@ -224,3 +202,64 @@ def validate_point_data_call(arguments: dict, memory: AgentMemory):
             }
 
     return None
+
+
+def validate_point_data_call(arguments: dict, memory: AgentMemory):
+    """Validate one ``get_point_data_from_coordinates`` call.
+
+    Args:
+        arguments: Parsed arguments from the model.
+        memory: Session memory (read-only).
+
+    Returns:
+        ``None`` to allow the call, or an error-result dict (with
+        ``is_error: True`` and a corrective message) to veto it.
+    """
+    # Invariant 0a: the exact coordinates must have been saved by the
+    # Location skill — they are the source of truth the call is checked
+    # against (this also enforces STEP 0 for coordinate flows).
+    if memory.coords is None:
+        return {
+            "error": (
+                "Rejected: no coordinates are saved in the session "
+                "memory. FIRST call save_location_context with "
+                "location_type='coord', location_format='spatial' and "
+                "coords=[lat, lon] EXACTLY as the user wrote them "
+                "(all decimals, never rounded), then retry this call."
+            ),
+            "is_error": True,
+        }
+
+    # Invariant 0b: the call's lat/lon must match the saved exact
+    # coordinates (strings are accepted, rounding is not).
+    saved_lat, saved_lon = memory.coords
+
+    try:
+        call_lat = float(arguments.get("lat"))
+        call_lon = float(arguments.get("lon"))
+
+    except (TypeError, ValueError):
+        call_lat = None
+        call_lon = None
+
+    # Non-numeric or mismatched coordinates are rejected with the exact
+    # values to copy; 1e-6 degrees (~0.1 m) is the tolerance.
+    if (
+        call_lat is None
+        or abs(call_lat - float(saved_lat)) > 1e-6
+        or abs(call_lon - float(saved_lon)) > 1e-6
+    ):
+        return {
+            "error": (
+                f"Rejected: lat={arguments.get('lat')} "
+                f"lon={arguments.get('lon')} do not match the exact "
+                f"coordinates saved in the session memory. Use exactly "
+                f"lat={saved_lat}, lon={saved_lon}. Never round or "
+                f"truncate coordinates."
+            ),
+            "is_error": True,
+        }
+
+    # Invariants 1-4 are shared with the polygon tools: delegate to the
+    # common layer validator (end_date is required by this tool's schema).
+    return validate_layer_call(arguments, memory, require_end_date=True)

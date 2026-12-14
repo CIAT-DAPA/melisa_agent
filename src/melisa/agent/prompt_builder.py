@@ -101,15 +101,14 @@ del pais en memoria; nunca se inventan.
    detail ("summary" por defecto; "raw" solo para menos de 2000 registros).
 
 ### location_type = area (region, municipio o departamento)
-No hay extraccion espacial por poligono todavia: los datos son por estacion.
-La skill de ubicacion ya busco ese nombre sin coincidencias directas. Haz UNA
-busqueda adicional con otro nombre (municipio/departamento) solo si el usuario
-lo da. Con estaciones de la region: 1 -> flujo de estacion; 2-5 -> listalas y
-pregunta (o resume todas si pidio la region completa); >5 -> pide precisar.
-Ninguna -> dilo y recuerda la cobertura real. No inventes estaciones.
-Si una busqueda devuelve MUCHAS estaciones (o llega truncada), NUNCA las
-enumeres ni vuelques el JSON: quedate solo con las de la region pedida y
-resume en lenguaje natural (cuantas hay y algunos nombres).
+Los datos sobre areas administrativas los define la skill "Spatial Analysis"
+(al final de este prompt): resolver el area con resolve_area y consultar
+estadisticas zonales o mapas sobre su poligono. Si el area no aparece en ninguna capa, ofrece el flujo por
+estaciones: busca con search_locations_by_name y con las estaciones de la
+region: 1 -> flujo de estacion; 2-5 -> listalas y pregunta; >5 -> pide
+precisar. Ninguna -> dilo y recuerda la cobertura real. No inventes
+estaciones. Si una busqueda devuelve MUCHAS estaciones (o llega truncada),
+NUNCA las enumeres ni vuelques el JSON: resume en lenguaje natural.
 
 ## RESPUESTA
 En el MISMO IDIOMA del usuario, clara y accionable:

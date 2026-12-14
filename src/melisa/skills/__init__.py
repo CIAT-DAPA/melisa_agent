@@ -12,6 +12,7 @@ from melisa.skills.country_config.skill import CountryConfigSkill
 from melisa.skills.detail_level.skill import DetailLevelSkill
 from melisa.skills.historical_data.skill import HistoricalDataSkill
 from melisa.skills.location.skill import LocationSkill
+from melisa.skills.spatial_analysis.skill import SpatialAnalysisSkill
 
 ACTIVE_SKILLS: list = [
     LocationSkill(),
@@ -19,6 +20,7 @@ ACTIVE_SKILLS: list = [
     CountryConfigSkill(),
     ClimatologySkill(),
     HistoricalDataSkill(),
+    SpatialAnalysisSkill(),
 ]
 
 

@@ -37,8 +37,15 @@ SERVER_TOOLS = {
     "list_admin_area_layers",
     "find_admin_area",
     "get_point_data_from_coordinates",
+    "get_polygon_climate_stats",
+    "get_polygon_climate_map",
 }
-LOCAL_TOOLS = {"save_location_context", "save_detail_level", "load_country_config"}
+LOCAL_TOOLS = {
+    "save_location_context",
+    "save_detail_level",
+    "load_country_config",
+    "save_area_context",
+}
 
 
 def test_fragment_loads_and_is_injected() -> None:

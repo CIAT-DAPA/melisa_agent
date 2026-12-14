@@ -31,7 +31,9 @@ class AgentMemory:
         locations: Station matches returned by search_locations_by_name
             when ``location_type == "sitio"``.
         area_name: Requested administrative area when ``location_type == "area"``.
-        area_geojson: Polygon of that area as a GeoJSON dict (Get Area skill).
+        area_layer: GeoServer layer the area belongs to (Spatial Analysis
+            skill); required by the polygon climate tools.
+        area_geojson: Polygon of that area as a GeoJSON dict (reserved).
         detail_level: "detail", "aggregation" or "summary" (Detail Level skill).
         country_config: Available variables/formats/layers for ``country``
             (Country Configuration skill).
@@ -43,6 +45,7 @@ class AgentMemory:
     coords: Optional[tuple] = None
     locations: list = field(default_factory=list)
     area_name: Optional[str] = None
+    area_layer: Optional[str] = None
     area_geojson: Optional[dict] = None
     detail_level: Optional[str] = None
     country_config: Optional[dict] = None
@@ -61,6 +64,7 @@ class AgentMemory:
         self.coords = None
         self.locations = []
         self.area_name = None
+        self.area_layer = None
         self.area_geojson = None
 
     def to_prompt_summary(self) -> str:
@@ -96,6 +100,10 @@ class AgentMemory:
             lines.append(f"- locations: {stations}")
         if self.area_name is not None:
             lines.append(f"- area_name: {self.area_name}")
+        if self.area_layer is not None:
+            # The layer is what the polygon climate tools take: showing
+            # it lets the model call them directly without re-resolving.
+            lines.append(f"- area_layer: {self.area_layer}")
         if self.detail_level is not None:
             lines.append(f"- detail_level: {self.detail_level}")
         if self.country_config is not None:

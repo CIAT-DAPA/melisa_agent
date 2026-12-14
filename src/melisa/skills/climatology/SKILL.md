@@ -54,9 +54,10 @@ skill does NOT apply: that is historical data, not climatology.
 5. Present values as long-term normals, not data of a specific year.
 
 ### area (region)
-Spatial extraction over a polygon is NOT available yet. Explain the
-limitation and offer the climatology of stations inside the region
-(station flow), or ask the user to pick a station.
+Handled by the Spatial Analysis skill: resolve the area, then call
+get_polygon_climate_stats with the climatology workspace/store pair,
+temporality='climatology' and months in MM format (start_date='01',
+end_date='12').
 
 ## Answering
 
