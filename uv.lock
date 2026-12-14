@@ -1260,8 +1260,8 @@ wheels = [
 
 [[package]]
 name = "melisa-agent"
-version = "0.1.0"
-source = { virtual = "." }
+version = "2.0.0"
+source = { editable = "." }
 dependencies = [
     { name = "gradio" },
     { name = "litellm" },
