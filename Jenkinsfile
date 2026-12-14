@@ -71,7 +71,7 @@ pipeline {
                             conda activate /home/scalderon/.conda/envs/demeter_llm_api
                             source .venv/bin/activate
                             fuser -k 5004/tcp || true
-                            nohup /home/demeter_llm/.local/bin/uv run src/app.py > /var/www/melisa/melisa_agent/agent.log 2>&1 &
+                            nohup /home/demeter_llm/.local/bin/uv run melisa > /var/www/melisa/melisa_agent/agent.log 2>&1 &
                         """
                     } catch (Exception e) {
                         echo "API Restart Error: ${e.message}"
