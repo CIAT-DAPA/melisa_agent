@@ -76,6 +76,62 @@ def test_text_blocks_kept_without_structured() -> None:
     print("PASS text blocks kept when no structured content")
 
 
+def test_image_blocks_become_files() -> None:
+    """ImageContent blocks are saved to files; base64 never travels.
+
+    get_polygon_climate_map returns the rendered map as an MCP
+    ImageContent block (base64 + mimeType): the agent must receive only
+    the saved file's PATH, outside the model-facing payload.
+    """
+    import base64
+    import json
+    import pathlib
+
+    png_bytes = b"\x89PNG\r\n\x1a\nfakeimagedata"
+    image_block = types.SimpleNamespace(
+        type="image",
+        data=base64.b64encode(png_bytes).decode("ascii"),
+        mimeType="image/png",
+    )
+    mcp_result = types.SimpleNamespace(
+        content=[image_block],
+        isError=False,
+        structuredContent=None,
+    )
+
+    result = asyncio.run(
+        execute_tool(FakeSession(mcp_result), "get_polygon_climate_map", {})
+    )
+
+    # One image saved, its bytes intact on disk.
+    assert result["is_error"] is False
+    assert len(result["images"]) == 1
+
+    path = pathlib.Path(result["images"][0])
+    assert path.exists()
+    assert path.read_bytes() == png_bytes
+    assert path.suffix == ".png"
+
+    # The base64 payload must NOT be anywhere in the serialized result.
+    assert image_block.data not in json.dumps(result)
+
+    # A corrupt image block is dropped without failing the call.
+    bad_block = types.SimpleNamespace(
+        type="image", data="%%%not-base64%%%", mimeType="image/png"
+    )
+    mcp_result = types.SimpleNamespace(
+        content=[bad_block], isError=False, structuredContent=None
+    )
+    result = asyncio.run(
+        execute_tool(FakeSession(mcp_result), "get_polygon_climate_map", {})
+    )
+    assert result["is_error"] is False
+    assert "images" not in result
+
+    path.unlink()
+    print("PASS image blocks become files")
+
+
 def test_exception_becomes_error_result() -> None:
     """A transport failure returns is_error instead of raising."""
     result = asyncio.run(
@@ -91,5 +147,6 @@ if __name__ == "__main__":
     # Each test is independent; run them all and fail loudly on error.
     test_structured_content_drops_text_blocks()
     test_text_blocks_kept_without_structured()
+    test_image_blocks_become_files()
     test_exception_becomes_error_result()
     print("\nAll execute_tool tests passed.")

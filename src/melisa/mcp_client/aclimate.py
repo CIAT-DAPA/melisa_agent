@@ -5,9 +5,15 @@ result normalization) so the agent loop and the skills never import
 ``mcp`` directly. Swapping the server or adding auth only touches here.
 """
 
+import base64
+import binascii
 import json
 import logging
+import mimetypes
+import tempfile
+import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from litellm.experimental_mcp_client import load_mcp_tools
@@ -19,6 +25,53 @@ logger = logging.getLogger(__name__)
 # Keywords used to locate the countries resource among the server's
 # resources, so the client does not depend on one exact URI spelling.
 COUNTRIES_RESOURCE_KEYWORDS = ("list_countries", "countries")
+
+# Session-local folder where image blocks (rendered maps) are saved.
+# The FILES go to the UI; only their paths travel through the agent.
+IMAGE_DIR = Path(tempfile.gettempdir()) / "melisa_images"
+
+
+def _save_image_block(block) -> "str | None":
+    """Persist one MCP ImageContent block to a local file.
+
+    The base64 payload is decoded and written to ``IMAGE_DIR``; only the
+    file PATH is returned. The payload must never travel inside the tool
+    result: a rendered map is hundreds of KB of base64 and would push
+    the system prompt out of the model's context window.
+
+    Args:
+        block: An MCP content block with ``data`` (base64 string) and
+            ``mimeType`` attributes.
+
+    Returns:
+        The saved file's absolute path, or ``None`` when the block's
+        payload cannot be decoded (logged, never raised).
+    """
+    data = getattr(block, "data", None)
+    mime_type = getattr(block, "mimeType", None) or "image/png"
+
+    # A block without payload cannot be saved.
+    if not data:
+        return None
+
+    try:
+        raw = base64.b64decode(data)
+
+    except (binascii.Error, ValueError):
+        # Corrupt payloads are reported in the log, not to the model.
+        logger.warning("Discarding image block with invalid base64 data")
+        return None
+
+    # Extension derived from the mime type (".png" when unknown).
+    extension = mimetypes.guess_extension(mime_type) or ".png"
+
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    path = IMAGE_DIR / f"map_{uuid.uuid4().hex}{extension}"
+    path.write_bytes(raw)
+
+    logger.info("Saved image block to %s (%s bytes)", path, len(raw))
+
+    return str(path)
 
 
 @asynccontextmanager
@@ -77,17 +130,33 @@ async def execute_tool(
             arguments=tool_arguments,
         )
 
-        # Loop: keep only the blocks that actually carry text; other
-        # block types (images, resources) have no use for this agent yet.
-        text_blocks = [
-            block.text
-            for block in mcp_result.content
-            if hasattr(block, "text")
-        ]
+        text_blocks: list = []
+        image_paths: list = []
+
+        # Loop: split the content blocks by kind — text goes to the
+        # model, images (rendered maps) are saved to files whose paths
+        # the agent loop forwards to the UI.
+        for block in mcp_result.content:
+            if hasattr(block, "text"):
+                text_blocks.append(block.text)
+
+            elif getattr(block, "type", None) == "image" or (
+                hasattr(block, "data") and hasattr(block, "mimeType")
+            ):
+                saved = _save_image_block(block)
+
+                # Only successfully decoded images are forwarded.
+                if saved:
+                    image_paths.append(saved)
 
         result: dict[str, Any] = {
             "is_error": bool(getattr(mcp_result, "isError", False)),
         }
+
+        # Image paths ride OUTSIDE the model-facing payload: the agent
+        # loop pops this key before serializing the result.
+        if image_paths:
+            result["images"] = image_paths
 
         structured_content = getattr(mcp_result, "structuredContent", None)
 

@@ -34,6 +34,37 @@ from melisa.skills import get_active_skills
 
 logger = logging.getLogger(__name__)
 
+# Canned tool-use refusals some models emit instead of calling tools
+# (observed verbatim from llama3.3: "Your function definitions do not
+# fully cover the aspects of this task. Please enhance them."). They are
+# training artifacts, not real answers, and must never reach the user.
+CANNED_REFUSAL_PATTERNS = (
+    "function definitions do not fully cover",
+    "do not fully cover the aspects of this task",
+    "please enhance them",
+    "functions do not cover",
+    "tools do not cover",
+)
+
+# Internal nudge sent back to the model after a canned refusal. It only
+# lives inside the current turn: app.py rebuilds the next turn's memory
+# from Gradio's history, which keeps user/assistant text only.
+REFUSAL_RETRY_MESSAGE = (
+    "That was not an answer to the user. The available tools DO cover "
+    "this request: the SESSION MEMORY already holds the resolved "
+    "location/area, country and valid workspace/store pairs. Follow the "
+    "skills' flows, call the tools you need NOW, and answer the user's "
+    "question in their language. Never reply about function or tool "
+    "definitions."
+)
+
+# Honest fallback (in the product's language) when the model repeats
+# the canned refusal even after the corrective retry.
+REFUSAL_FALLBACK_ANSWER = (
+    "Lo siento, tuve un problema interno al procesar tu consulta en "
+    "este intento. Por favor enviala de nuevo."
+)
+
 
 class _RescuedFunction:
     """Mimics the ``.function`` attribute of a native tool call."""
@@ -101,6 +132,11 @@ class AClimateAgent:
 
         self.memory: list = []
 
+        # Image files produced by tools during the CURRENT turn (e.g.
+        # rendered maps). app.py attaches them to the answer; reset at
+        # the start of every chat() call.
+        self.last_images: list = []
+
     def reset_memory(self) -> None:
         """Clear the conversation history (not the structured state)."""
         self.memory.clear()
@@ -118,6 +154,10 @@ class AClimateAgent:
         # before opening any connection.
         if not user_message.strip():
             return "Please provide a non-empty message to process."
+
+        # Images belong to ONE turn only: clear leftovers from the
+        # previous one before any tool runs.
+        self.last_images = []
 
         self.memory.append(
             {
@@ -244,6 +284,17 @@ class AClimateAgent:
         # call; two in a row means it is going in circles.
         stalled_iterations = 0
 
+        # Whether the one corrective retry after a canned tool-use
+        # refusal has been spent this turn (never more than one).
+        refusal_retried = False
+
+        # Every call key ATTEMPTED this turn (executed, cached or
+        # vetoed). A vetoed iteration whose calls are all new keys is
+        # the model CORRECTING course, not cycling, and must not feed
+        # the stall counter (observed: two successive vetoes, each
+        # fixing one invented argument, aborted a converging turn).
+        attempted_calls: set = set()
+
         # Names the rescue parser accepts: only real tools (MCP + local)
         # can be rescued from plain text, so quoted examples or data JSON
         # with made-up names are never executed by mistake.
@@ -318,6 +369,53 @@ class AClimateAgent:
                     "It was not possible to generate a response for the query."
                 )
 
+                # Canned refusals are not answers: retry ONCE with a
+                # corrective note; a repeat gets an honest fallback so
+                # the training artifact never reaches the user.
+                if self._is_canned_refusal(final_content):
+                    if (
+                        not refusal_retried
+                        and iteration < self.settings.max_iterations
+                    ):
+                        refusal_retried = True
+
+                        logger.warning(
+                            "Canned tool-use refusal detected at "
+                            "iteration %s - retrying with a corrective "
+                            "note: %s",
+                            iteration,
+                            final_content[:200],
+                        )
+
+                        self.memory.append(
+                            {
+                                "role": "assistant",
+                                "content": final_content,
+                            }
+                        )
+                        self.memory.append(
+                            {
+                                "role": "user",
+                                "content": REFUSAL_RETRY_MESSAGE,
+                            }
+                        )
+                        continue
+
+                    logger.warning(
+                        "Turn ended at iteration %s: canned refusal "
+                        "repeated - returning the honest fallback",
+                        iteration,
+                    )
+
+                    self.memory.append(
+                        {
+                            "role": "assistant",
+                            "content": REFUSAL_FALLBACK_ANSWER,
+                        }
+                    )
+
+                    return REFUSAL_FALLBACK_ANSWER
+
                 # Log how the turn ended and WHAT was answered: without
                 # this, a model that gives up with an apology instead of
                 # calling tools leaves no trace in the log.
@@ -348,6 +446,10 @@ class AClimateAgent:
             )
 
             made_progress = False
+
+            # Whether this iteration tried at least one call with
+            # arguments never attempted before this turn.
+            novel_attempt = False
 
             logger.debug("Tool calls detected: %s", len(tool_calls))
 
@@ -395,6 +497,11 @@ class AClimateAgent:
                 )
 
                 call_key = self._build_call_key(tool_name, tool_arguments)
+
+                # First time these exact arguments are tried this turn.
+                if call_key not in attempted_calls:
+                    novel_attempt = True
+                    attempted_calls.add(call_key)
 
                 # Repetition guard: an identical call this turn is served
                 # from cache, with a note telling the model to move on.
@@ -455,6 +562,11 @@ class AClimateAgent:
                                 "is_error": True,
                             }
 
+                        # Local tools may also produce images (e.g.
+                        # query_area_climate requesting a map): same
+                        # path collection as the MCP branch.
+                        result = self._collect_result_images(result)
+
                         # A local tool execution counts as progress and
                         # is cached (local tools are idempotent: saving
                         # the same context twice yields the same state).
@@ -502,6 +614,11 @@ class AClimateAgent:
                                 tool_arguments=tool_arguments,
                             )
 
+                            # Image files (rendered maps) never enter
+                            # the conversation: their paths move to
+                            # last_images for the UI.
+                            result = self._collect_result_images(result)
+
                             # Only a call that actually reached the
                             # server counts as progress and is cached
                             # for the repetition guard.
@@ -525,6 +642,17 @@ class AClimateAgent:
             # otherwise two quiet iterations in a row abort the turn.
             if made_progress:
                 stalled_iterations = 0
+
+            elif novel_attempt:
+                # Only vetoed/failed calls, but with NEW arguments: the
+                # model is correcting course (each veto message fixes
+                # one thing), so the turn is allowed to continue; the
+                # hard bound stays max_iterations.
+                logger.info(
+                    "Iteration %s had only rejected calls, but with new "
+                    "arguments - not counted as stalled",
+                    iteration,
+                )
 
             else:
                 stalled_iterations += 1
@@ -616,6 +744,55 @@ class AClimateAgent:
             f'(monthly instead of daily) or a shorter period. NEVER ask '
             f'the user to refine the query, and never mention internal '
             f'parameters to the user.]'
+        )
+
+    def _collect_result_images(self, result):
+        """Move tool-produced image paths from a result to the UI side.
+
+        Args:
+            result: The tool result (any shape; only dicts carrying an
+                ``images`` key are touched).
+
+        Returns:
+            The result, with ``images`` replaced by ``attached_images``
+            plus the model-facing note. The paths are appended to
+            ``self.last_images`` for app.py to attach to the answer —
+            neither image data nor file paths ever reach the model.
+        """
+        # Non-dict results carry no images.
+        if not isinstance(result, dict):
+            return result
+
+        images = result.pop("images", None)
+
+        if images:
+            self.last_images.extend(images)
+            result["attached_images"] = len(images)
+            result["note"] = (
+                "The image is already attached to your final answer "
+                "automatically. Describe briefly what it shows "
+                "(variable, area, period) and finish. Never paste "
+                "image data or file paths into the text."
+            )
+
+        return result
+
+    @staticmethod
+    def _is_canned_refusal(content: str) -> bool:
+        """Detect a canned tool-use refusal masquerading as an answer.
+
+        Args:
+            content: The model's final text for an iteration.
+
+        Returns:
+            ``True`` when the text matches a known refusal pattern
+            (``CANNED_REFUSAL_PATTERNS``), case-insensitively.
+        """
+        lowered = content.casefold()
+
+        # Loop: any known pattern marks the text as a canned refusal.
+        return any(
+            pattern in lowered for pattern in CANNED_REFUSAL_PATTERNS
         )
 
     @staticmethod

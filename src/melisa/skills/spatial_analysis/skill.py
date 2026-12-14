@@ -22,13 +22,42 @@ import logging
 from melisa.agent.memory import AgentMemory
 from melisa.mcp_client.aclimate import execute_tool, read_countries_resource
 from melisa.skills.base import Skill
-from melisa.skills.point_data_guard import collect_layer_pairs, validate_layer_call
+from melisa.skills.point_data_guard import (
+    DATE_PATTERN,
+    MONTH_PATTERN,
+    collect_layer_pairs,
+    validate_layer_call,
+)
 
 logger = logging.getLogger(__name__)
 
 # Hard cap of find_admin_area attempts per resolve_area call, so a name
 # that exists nowhere cannot trigger one search per published layer.
 MAX_FIND_ATTEMPTS = 8
+
+# Common spellings of each climate variable, mapped to the short name
+# the raster stores end with (climate_historical_monthly_co_prec).
+VARIABLE_ALIASES = {
+    "prec": "prec",
+    "precipitation": "prec",
+    "precipitacion": "prec",
+    "lluvia": "prec",
+    "rain": "prec",
+    "rainfall": "prec",
+    "tmax": "tmax",
+    "maximum temperature": "tmax",
+    "temperatura maxima": "tmax",
+    "tmin": "tmin",
+    "minimum temperature": "tmin",
+    "temperatura minima": "tmin",
+    "rad": "rad",
+    "solar radiation": "rad",
+    "radiacion solar": "rad",
+    "radiacion": "rad",
+    "et0": "et0",
+    "evapotranspiration": "et0",
+    "evapotranspiracion": "et0",
+}
 
 # MCP tools that query raster data clipped to an administrative area;
 # both take the same (layer, description, workspace, store, dates) shape.
@@ -239,8 +268,73 @@ class SpatialAnalysisSkill(Skill):
     )
 
     def local_tools(self) -> list:
-        """Declare ``resolve_area`` and ``save_area_context``."""
+        """Declare the area local tools (resolve, query, manual save)."""
         return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "query_area_climate",
+                    "description": (
+                        "Query climate data over the administrative "
+                        "area saved in the session memory (resolve_area "
+                        "first). It picks the right raster layer by "
+                        "itself. Use output='stats' for numbers and "
+                        "output='map' ONLY when the user explicitly "
+                        "asks for a map."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "variable": {
+                                "type": "string",
+                                "description": (
+                                    "Climate variable: prec, tmax, tmin, "
+                                    "rad or et0."
+                                ),
+                            },
+                            "temporality": {
+                                "type": "string",
+                                "enum": [
+                                    "daily",
+                                    "monthly",
+                                    "annual",
+                                    "climatology",
+                                ],
+                                "description": (
+                                    "monthly by default; climatology for "
+                                    "typical/no-period questions."
+                                ),
+                            },
+                            "start_date": {
+                                "type": "string",
+                                "description": (
+                                    "YYYY-MM-DD; for climatology a month "
+                                    "in MM format ('01'..'12')."
+                                ),
+                            },
+                            "end_date": {
+                                "type": "string",
+                                "description": (
+                                    "Same format as start_date; optional."
+                                ),
+                            },
+                            "output": {
+                                "type": "string",
+                                "enum": ["stats", "map"],
+                                "description": (
+                                    "stats (default) or map (only on "
+                                    "explicit request)."
+                                ),
+                            },
+                        },
+                        "required": [
+                            "variable",
+                            "temporality",
+                            "start_date",
+                        ],
+                    },
+                },
+            },
             {
                 "type": "function",
                 "function": {
@@ -331,10 +425,13 @@ class SpatialAnalysisSkill(Skill):
             ``{"saved": True, ...}`` echoing the stored context, or an
             ``is_error`` result describing what was invalid.
         """
-        # resolve_area is asynchronous (it calls MCP tools itself): the
-        # agent loop awaits the returned coroutine.
+        # resolve_area and query_area_climate are asynchronous (they
+        # call MCP tools themselves): the loop awaits the coroutine.
         if tool_name == "resolve_area":
             return self._resolve_area(arguments, memory, session)
+
+        if tool_name == "query_area_climate":
+            return self._query_area_climate(arguments, memory, session)
 
         # Wiring guard: the only other local tool is save_area_context.
         if tool_name != "save_area_context":
@@ -607,6 +704,165 @@ class SpatialAnalysisSkill(Skill):
             ),
             "is_error": True,
         }
+
+    async def _query_area_climate(
+        self,
+        arguments: dict,
+        memory: AgentMemory,
+        session,
+    ) -> dict:
+        """Query climate over the saved area, assembling the call in code.
+
+        The model only provides WHAT it needs (variable, temporality,
+        period, stats or map); layer/description come from the saved
+        area and workspace/store from the country configuration.
+        Observed: llama3.3 cannot assemble the 7-argument polygon call
+        even with the exact values served in the veto messages.
+
+        Args:
+            arguments: variable, temporality, start_date, optional
+                end_date and output ("stats" default, "map").
+            memory: Session memory (area + country configuration).
+            session: Open MCP session used for the server call.
+
+        Returns:
+            The polygon tool's result (images included for the loop to
+            collect), or an ``is_error`` result with the correction.
+        """
+        # The area must have been resolved first: it provides both the
+        # layer/description pair and the country configuration.
+        if not memory.area_name or not memory.area_layer:
+            return {
+                "error": (
+                    "Rejected: no administrative area is saved in the "
+                    "session memory. FIRST call resolve_area(area_name="
+                    "'<area name>', country='<COUNTRY>'), then repeat "
+                    "this call."
+                ),
+                "is_error": True,
+            }
+
+        if not isinstance(memory.country_config, dict):
+            return {
+                "error": (
+                    "The country configuration is not in memory. Call "
+                    "resolve_area again (it loads the configuration), "
+                    "then repeat this call."
+                ),
+                "is_error": True,
+            }
+
+        # Without an MCP session nothing can be queried; wiring bug.
+        if session is None:
+            return {
+                "error": "No MCP session available to query the area.",
+                "is_error": True,
+            }
+
+        temporality = str(arguments.get("temporality") or "monthly").strip()
+        variable = str(arguments.get("variable") or "").strip().casefold()
+        variable = VARIABLE_ALIASES.get(variable, variable)
+
+        pairs = collect_layer_pairs(memory.country_config)
+
+        # The layer for this request: matching temporality AND a store
+        # that ends with the variable's short name (the server's naming
+        # convention, e.g. climate_historical_monthly_co_prec).
+        chosen = None
+
+        # Loop: first pair satisfying both conditions wins.
+        for (workspace, store), pair_temporality in sorted(pairs.items()):
+            if pair_temporality != temporality:
+                continue
+
+            if store.casefold().endswith("_" + variable):
+                chosen = (workspace, store)
+                break
+
+        # No layer for that variable/temporality: list what EXISTS so
+        # the model offers real options instead of inventing.
+        if chosen is None:
+            available = sorted(
+                {
+                    f"{st.casefold().rsplit('_', 1)[-1]} ({temp})"
+                    for (ws, st), temp in pairs.items()
+                    if temp
+                }
+            )
+
+            return {
+                "error": (
+                    f"No raster layer exists for variable="
+                    f"'{arguments.get('variable')}' with temporality="
+                    f"'{temporality}' in this country. Available "
+                    f"variable (temporality) combinations: "
+                    f"{', '.join(available)}. Pick one of those."
+                ),
+                "is_error": True,
+            }
+
+        start_date = str(arguments.get("start_date") or "").strip()
+        end_raw = arguments.get("end_date")
+        end_date = str(end_raw).strip() if end_raw else None
+
+        # Date formats by temporality, validated BEFORE the server call
+        # (same rules the shared guard enforces).
+        if temporality == "climatology":
+            if not MONTH_PATTERN.match(start_date) or (
+                end_date and not MONTH_PATTERN.match(end_date)
+            ):
+                return {
+                    "error": (
+                        "With temporality='climatology' the dates are "
+                        "months in MM format, e.g. start_date='01', "
+                        "end_date='12' for the full year."
+                    ),
+                    "is_error": True,
+                }
+
+        elif not DATE_PATTERN.match(start_date) or (
+            end_date and not DATE_PATTERN.match(end_date)
+        ):
+            return {
+                "error": (
+                    f"With temporality='{temporality}' the dates must "
+                    f"be YYYY-MM-DD, e.g. start_date='2023-01-01', "
+                    f"end_date='2023-12-31'."
+                ),
+                "is_error": True,
+            }
+
+        # Maps only when the model explicitly asked for them.
+        tool_name = (
+            "get_polygon_climate_map"
+            if str(arguments.get("output") or "stats") == "map"
+            else "get_polygon_climate_stats"
+        )
+
+        tool_arguments = {
+            "layer": memory.area_layer,
+            "description": memory.area_name,
+            "workspace": chosen[0],
+            "store": chosen[1],
+            "start_date": start_date,
+            "temporality": temporality,
+        }
+
+        # end_date is optional in the polygon tools' schema.
+        if end_date:
+            tool_arguments["end_date"] = end_date
+
+        logger.info(
+            "query_area_climate -> %s with %s", tool_name, tool_arguments
+        )
+
+        # The result is returned AS IS: the agent loop collects any
+        # image paths and serializes the rest for the model.
+        return await execute_tool(
+            session=session,
+            tool_name=tool_name,
+            tool_arguments=tool_arguments,
+        )
 
     @staticmethod
     def _config_matches(config: dict, country: str) -> bool:

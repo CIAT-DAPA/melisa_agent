@@ -105,7 +105,9 @@ async def chat(message, history, request: gr.Request = None):
         request: Injected by Gradio; carries the session hash.
 
     Returns:
-        The agent's answer for this turn.
+        The agent's answer for this turn: plain text, or a multimodal
+        ``{"text": ..., "files": [...]}`` dict when tools produced
+        images this turn (e.g. a rendered climate map).
     """
     # Derive a stable session id; fall back to a shared bucket when the
     # request is unavailable (e.g. direct programmatic calls in tests).
@@ -114,7 +116,14 @@ async def chat(message, history, request: gr.Request = None):
     agent = AClimateAgent(SETTINGS, state=SESSIONS.get(session_id))
     agent.memory = build_memory_from_history(history)
 
-    return await agent.chat(message)
+    answer = await agent.chat(message)
+
+    # Tool-produced images (rendered maps) ride next to the text so
+    # Gradio displays them in the chat; the model never saw their data.
+    if agent.last_images:
+        return {"text": answer, "files": list(agent.last_images)}
+
+    return answer
 
 
 def build_app() -> gr.ChatInterface:

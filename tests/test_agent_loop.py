@@ -87,7 +87,11 @@ def make_response(message: FakeMessage):
     )
 
 
-async def run_script(script: list) -> tuple:
+async def run_script(
+    script: list,
+    tool_result: dict = None,
+    skills: list = None,
+) -> tuple:
     """Drive one agent turn against a scripted sequence of LLM replies.
 
     Args:
@@ -96,12 +100,15 @@ async def run_script(script: list) -> tuple:
             ("badjson", name, raw_args_string)   -> structured call, broken args
             ("text", content)                    -> plain text content
             ("final", content)                   -> final answer, no calls
+        tool_result: Optional canned result every fake MCP call returns
+            (defaults to a simple text success result).
+        skills: Optional active skills (e.g. one with a veto hook).
 
     Returns:
         (answer, executed, agent): the turn's final text, the list of
         (tool, args) actually executed against the fake MCP, and the agent.
     """
-    agent = AClimateAgent(make_settings(), skills=[])
+    agent = AClimateAgent(make_settings(), skills=skills or [])
     executed: list = []
     steps = iter(script)
 
@@ -130,6 +137,11 @@ async def run_script(script: list) -> tuple:
     async def fake_execute_tool(session, tool_name, tool_arguments):
         """Record the call and return a canned success result."""
         executed.append((tool_name, tool_arguments))
+
+        # A configured canned result is copied so the loop may pop keys.
+        if tool_result is not None:
+            return dict(tool_result)
+
         return {"content": [f"data from {tool_name}"], "is_error": False}
 
     # Patch the names the agent core actually uses.
@@ -422,6 +434,158 @@ def test_malformed_arguments_survive() -> None:
     print("PASS malformed arguments")
 
 
+def test_tool_images_are_collected() -> None:
+    """Image paths move to agent.last_images, never to the model.
+
+    The map tool's result carries 'images' (file paths): the loop must
+    pop them for the UI and tell the model the image is attached.
+    """
+    answer, executed, agent = asyncio.run(
+        run_script(
+            [
+                ("tools", [("get_polygon_climate_map", {"layer": "colombia_adm1"})]),
+                ("final", "Aqui tienes el mapa de precipitacion."),
+            ],
+            tool_result={
+                "is_error": False,
+                "images": ["/tmp/melisa_images/map_abc.png"],
+                "structured_content": {"result": "map rendered"},
+            },
+        )
+    )
+
+    assert answer == "Aqui tienes el mapa de precipitacion."
+    # The paths are available for app.py to attach...
+    assert agent.last_images == ["/tmp/melisa_images/map_abc.png"]
+
+    # ...while the model-facing tool message carries only the note.
+    tool_messages = [m for m in agent.memory if m.get("role") == "tool"]
+    assert "attached_images" in tool_messages[0]["content"]
+    assert "map_abc.png" not in tool_messages[0]["content"]
+    print("PASS tool images are collected for the UI")
+
+
+class VetoUnlessOkSkill:
+    """Test skill: vetoes every MCP call whose args lack ok=True."""
+
+    name = "veto_unless_ok"
+
+    def local_tools(self) -> list:
+        return []
+
+    def owns_tool(self, tool_name: str) -> bool:
+        return False
+
+    def prompt_fragment(self) -> str:
+        return "## SKILL: test"
+
+    def validate_mcp_call(self, tool_name, arguments, memory):
+        """Reject any call not carrying ok=True (corrective message)."""
+        if arguments.get("ok") is True:
+            return None
+
+        return {"error": "Rejected: send ok=true.", "is_error": True}
+
+
+def test_converging_vetoed_calls_do_not_stall() -> None:
+    """Distinct vetoed calls are course corrections, not a stall.
+
+    Reproduces the observed failure: two successive vetoes (each fixing
+    one invented argument) aborted the turn one step before the model
+    sent the fully corrected call.
+    """
+    answer, executed, _ = asyncio.run(
+        run_script(
+            [
+                ("tools", [("get_polygon_climate_stats", {"layer": "bad1"})]),
+                ("tools", [("get_polygon_climate_stats", {"layer": "bad2"})]),
+                ("tools", [("get_polygon_climate_stats", {"layer": "bad3"})]),
+                ("tools", [("get_polygon_climate_stats", {"ok": True})]),
+                ("final", "Llovieron 2856 mm en 2023."),
+            ],
+            skills=[VetoUnlessOkSkill()],
+        )
+    )
+
+    # The corrected call reached the server and the user got the answer.
+    assert answer == "Llovieron 2856 mm en 2023."
+    assert executed == [("get_polygon_climate_stats", {"ok": True})]
+    print("PASS converging vetoed calls do not stall")
+
+
+def test_identical_vetoed_calls_still_stall() -> None:
+    """Repeating the SAME vetoed call is a real cycle and aborts."""
+    answer, executed, _ = asyncio.run(
+        run_script(
+            [
+                ("tools", [("get_polygon_climate_stats", {"layer": "bad"})]),
+                ("tools", [("get_polygon_climate_stats", {"layer": "bad"})]),
+                ("tools", [("get_polygon_climate_stats", {"layer": "bad"})]),
+                ("final", "never reached"),
+            ],
+            skills=[VetoUnlessOkSkill()],
+        )
+    )
+
+    assert "No fue posible avanzar" in answer
+    assert executed == []
+    print("PASS identical vetoed calls still stall")
+
+
+CANNED_REFUSAL = (
+    "Your function definitions do not fully cover the aspects of this "
+    "task. Please enhance them."
+)
+
+
+def test_canned_refusal_is_retried() -> None:
+    """A canned tool-use refusal triggers ONE corrective retry.
+
+    Reproduces the observed failure: with the area and config already
+    in memory, llama3.3 answered the canned 'function definitions do
+    not fully cover...' instead of calling the tools.
+    """
+    answer, executed, agent = asyncio.run(
+        run_script(
+            [
+                ("text", CANNED_REFUSAL),
+                ("tools", [("get_daily_climate", {"location_id": 4})]),
+                ("final", "Total: 3200 mm en 2023."),
+            ]
+        )
+    )
+
+    # The user receives the real answer, never the canned text.
+    assert answer == "Total: 3200 mm en 2023."
+    assert len(executed) == 1
+
+    # The corrective note was injected inside the turn's memory.
+    user_messages = [
+        m["content"] for m in agent.memory if m.get("role") == "user"
+    ]
+    assert any("That was not an answer" in m for m in user_messages)
+    print("PASS canned refusal is retried")
+
+
+def test_repeated_canned_refusal_gets_honest_fallback() -> None:
+    """Two canned refusals end the turn with the Spanish fallback."""
+    answer, executed, agent = asyncio.run(
+        run_script(
+            [
+                ("text", CANNED_REFUSAL),
+                ("text", CANNED_REFUSAL),
+                ("final", "never reached"),
+            ]
+        )
+    )
+
+    # The canned English text never reaches the user.
+    assert "function definitions" not in answer
+    assert "Lo siento" in answer
+    assert executed == []
+    print("PASS repeated canned refusal gets honest fallback")
+
+
 def test_loop_exit_reasons_are_logged() -> None:
     """Every way a turn ends leaves an explicit trace in the log.
 
@@ -530,6 +694,11 @@ if __name__ == "__main__":
     test_schema_argument_normalization()
     test_loop_applies_normalization_before_server()
     test_malformed_arguments_survive()
+    test_tool_images_are_collected()
+    test_converging_vetoed_calls_do_not_stall()
+    test_identical_vetoed_calls_still_stall()
+    test_canned_refusal_is_retried()
+    test_repeated_canned_refusal_gets_honest_fallback()
     test_loop_exit_reasons_are_logged()
     test_prompt_builder_includes_memory_and_skills()
     print("\nAll agent-loop tests passed.")

@@ -28,30 +28,26 @@ climate, not about GeoServer layers.
 
 ## STEP B - Query the data
 
-1. resolve_area already left the country configuration in SESSION
-   MEMORY and its result lists the published workspace/store pairs
-   with their temporality.
-2. For each requested variable COPY the workspace and store EXACTLY
-   from the pair whose temporality MATCHES the request (from
-   resolve_area's result or the configuration in memory). The agent
-   REJECTS pairs that are not in the configuration.
-3. Temporality and dates follow the same rules as everywhere:
-   - DEFAULT "monthly"; "daily" only for day-level questions.
-   - "climatology" for typical/no-period questions, with months in MM
-     format (start_date='01', end_date='12').
-   - daily/monthly/annual use YYYY-MM-DD dates ("2023" ->
+1. Call query_area_climate ONCE PER VARIABLE. It queries the area
+   saved in SESSION MEMORY and picks the right raster layer by itself.
+   Example for "cuanto llovio en Putumayo en 2023?":
+   query_area_climate(variable='prec', temporality='monthly',
+   start_date='2023-01-01', end_date='2023-12-31', output='stats')
+2. Choose the arguments from the question:
+   - variable: prec (lluvia), tmax, tmin, rad or et0.
+   - temporality: DEFAULT "monthly"; "daily" only for day-level
+     questions; "climatology" for typical/no-period questions, with
+     months in MM format (start_date='01', end_date='12').
+   - dates: daily/monthly use YYYY-MM-DD ("2023" ->
      start_date=2023-01-01, end_date=2023-12-31).
-4. Call the tool for the question:
-   - Numbers (totals, averages, extremes, comparisons) ->
-     get_polygon_climate_stats(layer, description, workspace, store,
-     start_date, end_date, temporality). layer and description must be
-     EXACTLY the ones saved in SESSION MEMORY.
-   - A MAP, only when the user EXPLICITLY asks for one ("mapa",
-     "muestrame el mapa") -> get_polygon_climate_map with the same
-     arguments. The image is attached to your answer automatically:
-     describe briefly what it shows (variable, area, period); never
-     paste image data into the text.
-5. One call per variable; reuse results already obtained this turn.
+   - output: 'stats' for numbers (totals, averages, extremes,
+     comparisons); 'map' ONLY when the user EXPLICITLY asks for a map
+     ("mapa", "muestrame el mapa"). The map image is attached to your
+     answer automatically: describe briefly what it shows (variable,
+     area, period); never paste image data into the text.
+3. Do NOT call get_polygon_climate_stats or get_polygon_climate_map
+   directly: query_area_climate runs them with verified arguments.
+4. Reuse results already obtained this turn.
 
 ## Answering
 

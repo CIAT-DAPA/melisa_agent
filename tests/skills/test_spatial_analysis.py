@@ -49,6 +49,7 @@ LOCAL_TOOLS = {
     "load_country_config",
     "save_area_context",
     "resolve_area",
+    "query_area_climate",
 }
 
 # Country configuration shaped like the real resource.
@@ -399,6 +400,136 @@ def test_resolve_area_text_summary_payload() -> None:
     print("PASS resolve_area text summary payloads")
 
 
+def run_query(arguments, memory, canned_result=None, calls=None):
+    """Run query_area_climate with a fake server, returning its result."""
+    calls = calls if calls is not None else []
+    original = spatial_module.execute_tool
+
+    async def fake_execute_tool(session, tool_name, tool_arguments):
+        calls.append((tool_name, tool_arguments))
+        return canned_result or {
+            "is_error": False,
+            "structured_content": {"result": "stats text"},
+        }
+
+    spatial_module.execute_tool = fake_execute_tool
+
+    try:
+        skill = SpatialAnalysisSkill()
+        return asyncio.run(
+            skill.handle_tool(
+                "query_area_climate", arguments, memory, session=object()
+            )
+        )
+
+    finally:
+        spatial_module.execute_tool = original
+
+
+def test_query_area_climate_assembles_the_call() -> None:
+    """The wrapper builds the full polygon call from 4 simple args.
+
+    Reproduces the observed failure the wrapper removes: llama3.3
+    could not assemble the 7-argument polygon call even with the exact
+    values served by the veto messages.
+    """
+    calls: list = []
+    result = run_query(
+        {
+            # Alias: the model may say 'lluvia' instead of 'prec'.
+            "variable": "lluvia",
+            "temporality": "monthly",
+            "start_date": "2023-01-01",
+            "end_date": "2023-12-31",
+        },
+        make_memory(),
+        calls=calls,
+    )
+
+    assert result["is_error"] is False
+    assert calls == [
+        (
+            "get_polygon_climate_stats",
+            {
+                "layer": "administrative:gt_departments",
+                "description": "Baja Verapaz",
+                "workspace": "climate_historical_monthly",
+                "store": "climate_historical_monthly_gt_prec",
+                "start_date": "2023-01-01",
+                "temporality": "monthly",
+                "end_date": "2023-12-31",
+            },
+        )
+    ]
+    print("PASS query_area_climate assembles the call")
+
+
+def test_query_area_climate_map_passthrough() -> None:
+    """output='map' routes to the map tool; images pass through."""
+    calls: list = []
+    result = run_query(
+        {
+            "variable": "prec",
+            "temporality": "monthly",
+            "start_date": "2023-01-01",
+            "output": "map",
+        },
+        make_memory(),
+        canned_result={"is_error": False, "images": ["/tmp/map1.png"]},
+        calls=calls,
+    )
+
+    # The map tool was chosen and the images key survives untouched
+    # (the agent loop pops it for the UI).
+    assert calls[0][0] == "get_polygon_climate_map"
+    assert result["images"] == ["/tmp/map1.png"]
+    # end_date was optional and omitted.
+    assert "end_date" not in calls[0][1]
+    print("PASS query_area_climate map passthrough")
+
+
+def test_query_area_climate_corrective_errors() -> None:
+    """Unknown variable, bad dates and missing area get clear errors."""
+    memory = make_memory()
+
+    # Unknown variable: the real combinations are listed.
+    result = run_query(
+        {"variable": "viento", "temporality": "monthly", "start_date": "2023-01-01"},
+        memory,
+    )
+    assert result["is_error"] is True
+    assert "prec (monthly)" in result["error"]
+
+    # Climatology takes MM months, not calendar dates.
+    result = run_query(
+        {
+            "variable": "prec",
+            "temporality": "climatology",
+            "start_date": "2023-01-01",
+        },
+        memory,
+    )
+    assert result["is_error"] is True
+    assert "MM" in result["error"]
+
+    # Monthly takes calendar dates, not MM months.
+    result = run_query(
+        {"variable": "prec", "temporality": "monthly", "start_date": "01"},
+        memory,
+    )
+    assert result["is_error"] is True
+    assert "YYYY-MM-DD" in result["error"]
+
+    # Without a resolved area the model is sent to resolve_area.
+    result = run_query(
+        {"variable": "prec", "temporality": "monthly", "start_date": "2023-01-01"},
+        AgentMemory(),
+    )
+    assert result["is_error"] is True
+    assert "resolve_area" in result["error"]
+    print("PASS query_area_climate corrective errors")
+
+
 def test_fragment_loads_and_names_only_real_tools() -> None:
     """The SKILL.md loads, is injected and has no phantom tools."""
     skill = SpatialAnalysisSkill()
@@ -591,6 +722,9 @@ if __name__ == "__main__":
     test_resolve_area_rejects_server_negative_text()
     test_resolve_area_ambiguous_and_not_found()
     test_resolve_area_text_summary_payload()
+    test_query_area_climate_assembles_the_call()
+    test_query_area_climate_map_passthrough()
+    test_query_area_climate_corrective_errors()
     test_fragment_loads_and_names_only_real_tools()
     test_base_prompt_routes_area_to_skill()
     test_save_area_context()
