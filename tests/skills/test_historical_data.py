@@ -259,6 +259,359 @@ def test_guard_allows_small_daily_calls() -> None:
     print("PASS small daily calls pass")
 
 
+def test_range_results_are_annotated() -> None:
+    """The ranges results get the stay-on-task note; data results not.
+
+    Reproduces the observed failure: the model narrated the ranges
+    payload as the answer (misreading single-day samples as extremes)
+    and never called get_daily_climate.
+    """
+    skill = HistoricalDataSkill()
+    memory = AgentMemory()
+
+    # Loop: both range tools of this skill get the same note.
+    for tool in (
+        "get_available_climate_daily_date_ranges",
+        "get_available_climate_monthly_date_ranges",
+    ):
+        result = {"is_error": False, "structured_content": {"result": []}}
+        annotated = skill.annotate_mcp_result(tool, result, memory)
+
+        assert annotated is not None
+        assert "NOT climate data" in annotated["note"]
+        assert "single-day samples" in annotated["note"]
+
+    # Data tools are never annotated by this skill.
+    assert skill.annotate_mcp_result(
+        "get_daily_climate", {"is_error": False}, memory
+    ) is None
+    print("PASS range results are annotated")
+
+
+def run_station_query(arguments, memory, responses, calls=None):
+    """Run query_station_climate against scripted tool responses.
+
+    Args:
+        responses: Maps tool name -> unwrapped payload it returns.
+        calls: Output list of (tool_name, arguments).
+    """
+    import asyncio
+
+    import melisa.skills.historical_data.skill as hist_module
+
+    calls = calls if calls is not None else []
+    original = hist_module.execute_tool
+
+    async def fake_execute_tool(session, tool_name, tool_arguments):
+        calls.append((tool_name, tool_arguments))
+        return {
+            "is_error": False,
+            "structured_content": {"result": responses.get(tool_name, [])},
+        }
+
+    hist_module.execute_tool = fake_execute_tool
+
+    try:
+        skill = HistoricalDataSkill()
+        return asyncio.run(
+            skill.handle_tool(
+                "query_station_climate", arguments, memory, session=object()
+            )
+        )
+
+    finally:
+        hist_module.execute_tool = original
+
+
+def station_memory() -> AgentMemory:
+    """Memory with one saved station, as resolve_station leaves it."""
+    memory = AgentMemory()
+    memory.location_type = "sitio"
+    memory.location_format = "location"
+    memory.country = "GUATEMALA"
+    memory.locations = [{"id": 188, "name": "Salama"}]
+    return memory
+
+
+RANGES = [
+    {"name": "Precipitation", "min_date": "1982-01-01", "max_date": "2026-06-30"}
+]
+
+
+def test_query_station_climate_monthly() -> None:
+    """The wrapper checks the range in code and runs the data tool."""
+    calls: list = []
+    result = run_station_query(
+        {
+            "temporality": "monthly",
+            "start_date": "2023-01-01",
+            "end_date": "2023-12-31",
+        },
+        station_memory(),
+        {"get_available_climate_monthly_date_ranges": RANGES},
+        calls,
+    )
+
+    assert result["is_error"] is False
+    # Range first (in code), then the data tool with the right args.
+    assert calls[0][0] == "get_available_climate_monthly_date_ranges"
+    assert calls[1] == (
+        "get_monthly_climate",
+        {
+            "location_id": 188,
+            "start_date": "2023-01-01",
+            "end_date": "2023-12-31",
+            "detail": "summary",
+        },
+    )
+    print("PASS query_station_climate monthly")
+
+
+def test_query_station_climate_clips_and_guards() -> None:
+    """Out-of-range periods clip (noted) or error; daily raw capped."""
+    # Clipping: the request starts before the available range.
+    calls: list = []
+    result = run_station_query(
+        {
+            "temporality": "monthly",
+            "start_date": "1970-01-01",
+            "end_date": "2023-12-31",
+        },
+        station_memory(),
+        {"get_available_climate_monthly_date_ranges": RANGES},
+        calls,
+    )
+    assert calls[1][1]["start_date"] == "1982-01-01"
+    assert "clipped" in result["note"]
+
+    # Fully outside: clear error, no data call.
+    calls = []
+    result = run_station_query(
+        {
+            "temporality": "monthly",
+            "start_date": "1970-01-01",
+            "end_date": "1975-12-31",
+        },
+        station_memory(),
+        {"get_available_climate_monthly_date_ranges": RANGES},
+        calls,
+    )
+    assert result["is_error"] is True
+    assert "1982-01-01" in result["error"]
+    assert len(calls) == 1
+
+    # Daily raw over a year: the payload matrix, enforced in code.
+    result = run_station_query(
+        {
+            "temporality": "daily",
+            "start_date": "2023-01-01",
+            "end_date": "2023-12-31",
+            "detail": "raw",
+        },
+        station_memory(),
+        {"get_available_climate_daily_date_ranges": RANGES},
+    )
+    assert result["is_error"] is True
+    assert "monthly" in result["error"]
+
+    # No station saved and no name: the correction asks for the name.
+    result = run_station_query(
+        {"temporality": "monthly", "start_date": "2023-01-01"},
+        AgentMemory(),
+        {},
+    )
+    assert result["is_error"] is True
+    assert "adding name=" in result["error"]
+    print("PASS query_station_climate clips + guards")
+
+
+def test_query_station_climate_resolves_inline() -> None:
+    """With 'name' in the call, the WHOLE station flow is one call.
+
+    Reproduces the observed failure: told to call resolve_station
+    first, the model asked the USER which station 'Salama' was.
+    """
+    import asyncio
+
+    import melisa.skills.historical_data.skill as hist_module
+    import melisa.skills.location.skill as location_module
+
+    memory = AgentMemory()
+    calls: list = []
+
+    async def fake_execute_tool(session, tool_name, tool_arguments):
+        calls.append((tool_name, tool_arguments))
+
+        if tool_name == "search_locations_by_name":
+            payload = [
+                {"id": 188, "name": "Salama", "country_name": "GUATEMALA"}
+            ]
+        elif tool_name == "get_available_climate_daily_date_ranges":
+            payload = RANGES
+        else:
+            payload = {"ok": True}
+
+        return {
+            "is_error": False,
+            "structured_content": {"result": payload},
+        }
+
+    original_hist = hist_module.execute_tool
+    original_loc = location_module.execute_tool
+    hist_module.execute_tool = fake_execute_tool
+    location_module.execute_tool = fake_execute_tool
+
+    try:
+        skill = HistoricalDataSkill()
+        result = asyncio.run(
+            skill.handle_tool(
+                "query_station_climate",
+                {
+                    "name": "Salama",
+                    "temporality": "daily",
+                    "start_date": "2023-01-01",
+                    "end_date": "2023-12-31",
+                    "detail": "summary",
+                },
+                memory,
+                session=object(),
+            )
+        )
+
+    finally:
+        hist_module.execute_tool = original_hist
+        location_module.execute_tool = original_loc
+
+    # One model call drove: search -> (save) -> ranges -> data.
+    assert [name for name, _ in calls] == [
+        "search_locations_by_name",
+        "get_available_climate_daily_date_ranges",
+        "get_daily_climate",
+    ]
+    assert calls[-1][1]["location_id"] == 188
+    assert result["is_error"] is False
+
+    # The station stayed saved for the following turns.
+    assert memory.location_type == "sitio"
+    assert memory.country == "GUATEMALA"
+
+    # Without a saved station AND without name, the correction tells
+    # the model to add the name — never to ask the user.
+    result = asyncio.run(
+        skill.handle_tool(
+            "query_station_climate",
+            {"temporality": "monthly", "start_date": "2023-01-01"},
+            AgentMemory(),
+            session=object(),
+        )
+    )
+    assert result["is_error"] is True
+    assert "adding name=" in result["error"]
+    assert "Never ask the user" in result["error"]
+    print("PASS query_station_climate resolves inline")
+
+
+def test_query_station_climate_climatology() -> None:
+    """temporality='climatology' routes to get_climatology with months."""
+    calls: list = []
+    result = run_station_query(
+        {"temporality": "climatology", "start_date": "01", "end_date": "12"},
+        station_memory(),
+        {},
+        calls,
+    )
+
+    assert result["is_error"] is False
+    assert calls == [
+        (
+            "get_climatology",
+            {
+                "location_id": 188,
+                "start_month": 1,
+                "end_month": 12,
+                "detail": "summary",
+            },
+        )
+    ]
+    print("PASS query_station_climate climatology")
+
+
+def test_query_point_climate_assembles_the_call() -> None:
+    """The point wrapper builds the 7-argument call from 4 simple args.
+
+    Reproduces the observed failure: llama3.3 narrated a plan about
+    calling get_point_data_from_coordinates instead of calling it, and
+    mutated the coordinates in the text.
+    """
+    import asyncio
+
+    import melisa.skills.historical_data.skill as hist_module
+
+    memory = AgentMemory()
+    memory.location_type = "coord"
+    memory.location_format = "spatial"
+    memory.coords = (15.86812, -90.34647)
+    memory.country = "GUATEMALA"
+    memory.country_config = GT_CONFIG
+
+    calls: list = []
+    original = hist_module.execute_tool
+
+    async def fake_execute_tool(session, tool_name, tool_arguments):
+        calls.append((tool_name, tool_arguments))
+        return {"is_error": False, "structured_content": {"result": "data"}}
+
+    hist_module.execute_tool = fake_execute_tool
+
+    try:
+        skill = HistoricalDataSkill()
+        result = asyncio.run(
+            skill.handle_tool(
+                "query_point_climate",
+                {
+                    "variable": "lluvia",
+                    "temporality": "monthly",
+                    "start_date": "2023-01-01",
+                    "end_date": "2023-12-31",
+                },
+                memory,
+                session=object(),
+            )
+        )
+
+    finally:
+        hist_module.execute_tool = original
+
+    assert result["is_error"] is False
+    assert calls == [
+        (
+            "get_point_data_from_coordinates",
+            {
+                "lat": 15.86812,
+                "lon": -90.34647,
+                "workspace": "climate_historical_monthly",
+                "store": "climate_historical_monthly_gt_prec",
+                "start_date": "2023-01-01",
+                "end_date": "2023-12-31",
+                "temporality": "monthly",
+            },
+        )
+    ]
+
+    # Without saved coordinates the model is sent to the save step.
+    result = asyncio.run(
+        skill.handle_tool(
+            "query_point_climate",
+            {"variable": "prec", "temporality": "monthly", "start_date": "2023-01-01"},
+            AgentMemory(),
+            session=object(),
+        )
+    )
+    assert result["is_error"] is True
+    assert "save_location_context" in result["error"]
+    print("PASS query_point_climate assembles the call")
+
+
 def test_fragment_has_payload_matrix() -> None:
     """SKILL.md carries the question->temporality/detail choice matrix."""
     fragment = HistoricalDataSkill().prompt_fragment()
@@ -291,6 +644,12 @@ if __name__ == "__main__":
     test_correct_monthly_call_passes()
     test_guard_vetoes_daily_raw_over_long_period()
     test_guard_allows_small_daily_calls()
+    test_range_results_are_annotated()
+    test_query_station_climate_monthly()
+    test_query_station_climate_clips_and_guards()
+    test_query_station_climate_resolves_inline()
+    test_query_station_climate_climatology()
+    test_query_point_climate_assembles_the_call()
     test_fragment_has_payload_matrix()
     test_base_prompt_truncation_and_internals_rules()
     print("\nAll historical-data tests passed.")

@@ -194,7 +194,6 @@ def test_loop_routes_both_local_tools() -> None:
         agent._run_agent_loop(
             session=None,
             tools=[{"function": {"name": "search_locations_by_name", "description": "t"}}],
-            system_prompt={"role": "system", "content": "test"},
         )
     )
 

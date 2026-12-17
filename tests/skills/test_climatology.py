@@ -195,6 +195,9 @@ def test_veto_invented_pair_lists_valid_ones() -> None:
     assert veto is not None and veto["is_error"] is True
     assert "do not invent" in veto["error"]
     assert "climate_historical_climatology_gt_prec" in veto["error"]
+    # The correction routes to the wrapper, never to a retry of the
+    # raw tool (observed: workspace=None retries until giving up).
+    assert "query_point_climate" in veto["error"]
     print("PASS veto invented pair (lists valid ones)")
 
 
@@ -300,7 +303,6 @@ def test_loop_veto_blocks_server_then_allows_corrected() -> None:
         agent._run_agent_loop(
             session=None,
             tools=[{"function": {"name": "get_point_data_from_coordinates", "description": "t"}}],
-            system_prompt={"role": "system", "content": "test"},
         )
     )
 
@@ -327,6 +329,10 @@ def test_same_call_revalidates_after_state_fix() -> None:
         """Minimal local tool that simulates load_country_config."""
 
         name = "config_setter"
+
+        def prompt_fragment(self) -> str:
+            """No SKILL.md: the loop rebuilds the prompt per iteration."""
+            return "## SKILL: config setter (test)"
 
         def local_tools(self):
             return [
@@ -413,7 +419,6 @@ def test_same_call_revalidates_after_state_fix() -> None:
         agent._run_agent_loop(
             session=None,
             tools=[{"function": {"name": "get_point_data_from_coordinates", "description": "t"}}],
-            system_prompt={"role": "system", "content": "test"},
         )
     )
 
@@ -480,6 +485,27 @@ def test_exact_coords_pass_even_as_strings() -> None:
     print("PASS exact coords pass (strings accepted)")
 
 
+def test_climatology_ranges_are_annotated() -> None:
+    """The climatology ranges result gets the stay-on-task note."""
+    skill = ClimatologySkill()
+    memory = AgentMemory()
+
+    result = {"is_error": False, "structured_content": {"result": []}}
+    annotated = skill.annotate_mcp_result(
+        "get_available_climate_climatology_date_ranges", result, memory
+    )
+
+    assert annotated is not None
+    assert "NOT climate data" in annotated["note"]
+    assert "get_climatology" in annotated["note"]
+
+    # Other tools are never annotated by this skill.
+    assert skill.annotate_mcp_result(
+        "get_climatology", {"is_error": False}, memory
+    ) is None
+    print("PASS climatology ranges are annotated")
+
+
 if __name__ == "__main__":
     # Each test is independent; run them all and fail loudly on error.
     test_fragment_loads_and_is_injected()
@@ -495,4 +521,5 @@ if __name__ == "__main__":
     test_veto_without_saved_coords()
     test_veto_rounded_coords()
     test_exact_coords_pass_even_as_strings()
+    test_climatology_ranges_are_annotated()
     print("\nAll climatology tests passed.")

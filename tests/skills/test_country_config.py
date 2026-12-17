@@ -185,7 +185,62 @@ def test_load_existing_country() -> None:
     conf = memory.country_config["climate_measures"][0]["spatial_climate_conf"][0]
     assert conf["workspace"] == "climate_historical_monthly"
     assert conf["store"] == "climate_historical_monthly_gt_prec"
+
+    # Without a location in memory this IS likely the country-offer
+    # question: the summary may be narrated, so no plumbing note.
+    assert "note" not in result
     print("PASS load existing country (compact summary + full memory)")
+
+
+def test_load_with_location_adds_plumbing_note() -> None:
+    """With a location resolved, the result warns it is plumbing.
+
+    Reproduces the observed failure: in the coordinates flow the model
+    narrated this summary as the country's data offer and forgot the
+    user's question.
+    """
+    skill = CountryConfigSkill()
+
+    # Coord flow: the note includes the point-data continuation hint.
+    memory = AgentMemory()
+    memory.location_type = "coord"
+    memory.location_format = "spatial"
+    memory.coords = (15.86812, -90.34647)
+
+    result = asyncio.run(
+        skill.handle_tool(
+            "load_country_config",
+            {"country": "GUATEMALA"},
+            memory,
+            session=make_session(CATALOGUE),
+        )
+    )
+
+    assert result.get("saved") is True
+    assert "do NOT describe it" in result["note"]
+    # The continuation points to the WRAPPER, never to the raw tool
+    # (the old note sent the model to get_point_data_from_coordinates,
+    # which it called with workspace=None and then gave up).
+    assert "query_point_climate" in result["note"]
+    assert "Never call get_point_data_from_coordinates" in result["note"]
+
+    # Station flow: the note is present without the coord hint.
+    memory = AgentMemory()
+    memory.location_type = "sitio"
+    memory.locations = [{"id": 188, "name": "Salama"}]
+
+    result = asyncio.run(
+        skill.handle_tool(
+            "load_country_config",
+            {"country": "GUATEMALA"},
+            memory,
+            session=make_session(CATALOGUE),
+        )
+    )
+
+    assert "do NOT describe it" in result["note"]
+    assert "query_point_climate" not in result["note"]
+    print("PASS load with location adds plumbing note")
 
 
 def test_envelope_shapes() -> None:
@@ -359,7 +414,6 @@ def test_loop_awaits_async_handler() -> None:
         agent._run_agent_loop(
             session=make_session(CATALOGUE),
             tools=[],
-            system_prompt={"role": "system", "content": "test"},
         )
     )
 
@@ -376,6 +430,7 @@ def test_loop_awaits_async_handler() -> None:
 if __name__ == "__main__":
     # Each test is independent; run them all and fail loudly on error.
     test_load_existing_country()
+    test_load_with_location_adds_plumbing_note()
     test_envelope_shapes()
     test_unknown_country_lists_available()
     test_resource_failures_become_tool_errors()

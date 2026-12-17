@@ -91,6 +91,7 @@ async def run_script(
     script: list,
     tool_result: dict = None,
     skills: list = None,
+    prompts: list = None,
 ) -> tuple:
     """Drive one agent turn against a scripted sequence of LLM replies.
 
@@ -103,6 +104,8 @@ async def run_script(
         tool_result: Optional canned result every fake MCP call returns
             (defaults to a simple text success result).
         skills: Optional active skills (e.g. one with a veto hook).
+        prompts: Optional output list; when given, the SYSTEM prompt
+            content of every LLM call is appended to it.
 
     Returns:
         (answer, executed, agent): the turn's final text, the list of
@@ -114,6 +117,10 @@ async def run_script(
 
     async def fake_completion(**kwargs):
         """Return the next scripted LLM reply (final answer when exhausted)."""
+        # Record the system prompt actually sent on this iteration.
+        if prompts is not None:
+            prompts.append(kwargs["messages"][0]["content"])
+
         try:
             step = next(steps)
         except StopIteration:
@@ -168,7 +175,6 @@ async def run_script(
     answer = await agent._run_agent_loop(
         session=None,
         tools=tool_defs,
-        system_prompt={"role": "system", "content": "test"},
     )
 
     return answer, executed, agent
@@ -329,7 +335,6 @@ def test_oversized_tool_result_is_truncated() -> None:
         await agent._run_agent_loop(
             session=None,
             tools=[{"function": {"name": "search_locations_by_name", "description": "t"}}],
-            system_prompt={"role": "system", "content": "test"},
         )
         return agent
 
@@ -486,6 +491,103 @@ class VetoUnlessOkSkill:
 
         return {"error": "Rejected: send ok=true.", "is_error": True}
 
+    def annotate_mcp_result(self, tool_name, result, memory):
+        """No annotations from this test skill."""
+        return None
+
+
+class AnnotatingSkill(VetoUnlessOkSkill):
+    """Test skill that appends a note to one tool's results."""
+
+    name = "annotating"
+
+    def validate_mcp_call(self, tool_name, arguments, memory):
+        return None
+
+    def annotate_mcp_result(self, tool_name, result, memory):
+        """Annotate only the ranges tool, like the data skills do."""
+        if tool_name != "get_available_climate_daily_date_ranges":
+            return None
+
+        result["note"] = "These are only the ranges; query the data NOW."
+        return result
+
+
+class SetCountrySkill(VetoUnlessOkSkill):
+    """Test skill: a local tool that mutates the session state."""
+
+    name = "set_country"
+
+    def local_tools(self) -> list:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "set_country",
+                    "description": "t",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+
+    def owns_tool(self, tool_name: str) -> bool:
+        return tool_name == "set_country"
+
+    def handle_tool(self, tool_name, arguments, memory, session=None):
+        """Write one memory field, like save_location_context does."""
+        memory.country = "GUATEMALA"
+        return {"saved": True}
+
+    def validate_mcp_call(self, tool_name, arguments, memory):
+        return None
+
+
+def test_system_prompt_is_rebuilt_each_iteration() -> None:
+    """Mid-turn state changes reach the next iteration's SESSION MEMORY.
+
+    Reproduces the observed failure: the model saved the location in
+    iteration 2, but iterations 3+ still read the turn-start prompt
+    with an EMPTY memory, contradicting the tools' notes ("the
+    location is already in SESSION MEMORY") — it ended up asking the
+    user what the original question was.
+    """
+    prompts: list = []
+
+    asyncio.run(
+        run_script(
+            [
+                ("tools", [("set_country", {})]),
+                ("final", "ok"),
+            ],
+            skills=[SetCountrySkill()],
+            prompts=prompts,
+        )
+    )
+
+    # Iteration 1 ran before the save: no state in the prompt...
+    assert "country: GUATEMALA" not in prompts[0]
+    # ...iteration 2 must already see the saved state.
+    assert "country: GUATEMALA" in prompts[1]
+    print("PASS system prompt is rebuilt each iteration")
+
+
+def test_mcp_results_are_annotated_by_skills() -> None:
+    """A skill's annotation reaches the serialized tool message."""
+    answer, executed, agent = asyncio.run(
+        run_script(
+            [
+                ("tools", [("get_available_climate_daily_date_ranges", {"location_id": 188})]),
+                ("final", "ok"),
+            ],
+            skills=[AnnotatingSkill()],
+        )
+    )
+
+    assert answer == "ok"
+    tool_messages = [m for m in agent.memory if m.get("role") == "tool"]
+    assert "query the data NOW" in tool_messages[0]["content"]
+    print("PASS MCP results are annotated by skills")
+
 
 def test_converging_vetoed_calls_do_not_stall() -> None:
     """Distinct vetoed calls are course corrections, not a stall.
@@ -584,6 +686,79 @@ def test_repeated_canned_refusal_gets_honest_fallback() -> None:
     assert "Lo siento" in answer
     assert executed == []
     print("PASS repeated canned refusal gets honest fallback")
+
+
+PLUMBING_ECHO = (
+    'La ubicación ha sido guardada correctamente como "sitio" con el '
+    "nombre Salama. ¿Cuál es su consulta sobre Salama?"
+)
+
+
+def test_plumbing_echo_is_retried() -> None:
+    """Narrating the save to the user is retried like a refusal.
+
+    Reproduces the observed failure: after save_location_context the
+    model echoed the internal note to the user and bounced the
+    question back instead of querying the data.
+    """
+    answer, executed, agent = asyncio.run(
+        run_script(
+            [
+                ("text", PLUMBING_ECHO),
+                ("tools", [("get_monthly_climate", {"location_id": 188})]),
+                ("final", "La temperatura promedio fue 25.3°C."),
+            ]
+        )
+    )
+
+    # The user receives the real answer, never the bookkeeping echo.
+    assert answer == "La temperatura promedio fue 25.3°C."
+    assert len(executed) == 1
+
+    # The plumbing-specific corrective note was injected.
+    user_messages = [
+        m["content"] for m in agent.memory if m.get("role") == "user"
+    ]
+    assert any("internal bookkeeping" in m for m in user_messages)
+    print("PASS plumbing echo is retried")
+
+
+def test_workspace_leak_is_retried() -> None:
+    """A final answer leaking raster plumbing words is retried.
+
+    Reproduces the observed failure: "no puedo proporcionar los datos
+    ... debido a que no tengo la información necesaria sobre el
+    workspace y el store para ese país".
+    """
+    leak = (
+        "Lo siento, no tengo la información necesaria sobre el "
+        "workspace y el store para ese país."
+    )
+
+    answer, executed, agent = asyncio.run(
+        run_script(
+            [
+                ("text", leak),
+                ("tools", [("get_monthly_climate", {"location_id": 188})]),
+                ("final", "Llovieron 1038 mm en 2023."),
+            ]
+        )
+    )
+
+    assert answer == "Llovieron 1038 mm en 2023."
+    assert "workspace" not in answer
+    print("PASS workspace leak is retried")
+
+
+def test_country_offer_case_is_scoped() -> None:
+    """The country-offer special case excludes messages with a location."""
+    from melisa.agent.prompt_builder import BASE_PROMPT_TEMPLATE
+
+    assert "SOLO aplica cuando el mensaje NO trae ningun sitio" in (
+        BASE_PROMPT_TEMPLATE
+    )
+    assert "nunca de oferta del pais" in BASE_PROMPT_TEMPLATE
+    print("PASS country-offer case is scoped")
 
 
 def test_loop_exit_reasons_are_logged() -> None:
@@ -697,8 +872,13 @@ if __name__ == "__main__":
     test_tool_images_are_collected()
     test_converging_vetoed_calls_do_not_stall()
     test_identical_vetoed_calls_still_stall()
+    test_system_prompt_is_rebuilt_each_iteration()
+    test_mcp_results_are_annotated_by_skills()
     test_canned_refusal_is_retried()
     test_repeated_canned_refusal_gets_honest_fallback()
+    test_plumbing_echo_is_retried()
+    test_workspace_leak_is_retried()
+    test_country_offer_case_is_scoped()
     test_loop_exit_reasons_are_logged()
     test_prompt_builder_includes_memory_and_skills()
     print("\nAll agent-loop tests passed.")
