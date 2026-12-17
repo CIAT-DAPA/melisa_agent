@@ -35,29 +35,8 @@ logger = logging.getLogger(__name__)
 # that exists nowhere cannot trigger one search per published layer.
 MAX_FIND_ATTEMPTS = 8
 
-# Common spellings of each climate variable, mapped to the short name
-# the raster stores end with (climate_historical_monthly_co_prec).
-VARIABLE_ALIASES = {
-    "prec": "prec",
-    "precipitation": "prec",
-    "precipitacion": "prec",
-    "lluvia": "prec",
-    "rain": "prec",
-    "rainfall": "prec",
-    "tmax": "tmax",
-    "maximum temperature": "tmax",
-    "temperatura maxima": "tmax",
-    "tmin": "tmin",
-    "minimum temperature": "tmin",
-    "temperatura minima": "tmin",
-    "rad": "rad",
-    "solar radiation": "rad",
-    "radiacion solar": "rad",
-    "radiacion": "rad",
-    "et0": "et0",
-    "evapotranspiration": "et0",
-    "evapotranspiracion": "et0",
-}
+# The variable aliases are shared with the other query wrappers.
+from melisa.skills.raster_query import VARIABLE_ALIASES  # noqa: E402
 
 # MCP tools that query raster data clipped to an administrative area;
 # both take the same (layer, description, workspace, store, dates) shape.

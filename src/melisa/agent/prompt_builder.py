@@ -81,6 +81,9 @@ CASO ESPECIAL - pregunta por la OFERTA de datos de un PAIS ("que datos tienes
 para Guatemala?", "que variables hay en Nicaragua?"): NO busques estaciones.
 Llama load_country_config con ese pais y responde desde el catalogo: variables
 disponibles (con formato location/spatial), indicadores y numero de estaciones.
+SOLO aplica cuando el mensaje NO trae ningun sitio, area ni coordenadas: si
+los trae, el pais es solo contexto de la ubicacion ("en 15.86812, -90.34647
+(Guatemala)" es una consulta de COORDENADAS, nunca de oferta del pais).
 
 Si no hay ubicacion ni en el mensaje ni en la memoria, pregunta y detente.
 Si la memoria tiene varios sitios parecidos en 'locations', pregunta cual quiere

@@ -210,13 +210,45 @@ class CountryConfigSkill(Skill):
                 # ...but the model receives a COMPACT summary: the full
                 # entry (15KB+ for some countries) would waste context
                 # and hit the tool-result truncation cap.
-                return {
+                result = {
                     "saved": True,
                     "country": entry_name,
                     "stations": entry.get("stations"),
                     "climate_measures": self._summarize_measures(entry),
                     "indicators": self._summarize_indicators(entry),
                 }
+
+                # With a location already resolved, this load is plumbing
+                # for a data flow, never the answer. Observed: llama3.3
+                # narrated this summary as the country's data offer and
+                # forgot the user's question (twice: after a station
+                # save and in the coordinates flow).
+                if memory.location_type is not None:
+                    hint = ""
+
+                    # The coord flow continues with the query wrapper,
+                    # never with the raw point tool (observed: the old
+                    # note sent the model to the raw tool, which it
+                    # called with workspace=None and then gave up).
+                    if memory.location_type == "coord":
+                        hint = (
+                            " For the saved coordinates call "
+                            "query_point_climate(variable=..., "
+                            "temporality=..., start_date=..., "
+                            "end_date=...): it picks workspace and "
+                            "store by itself. Never call "
+                            "get_point_data_from_coordinates directly."
+                        )
+
+                    result["note"] = (
+                        "Configuration loaded (internal plumbing). The "
+                        "user did NOT ask about the country's "
+                        "catalogue: do NOT describe it. Continue NOW "
+                        "with the user's ORIGINAL question using the "
+                        "location already in SESSION MEMORY." + hint
+                    )
+
+                return result
 
         # No entry matched: tell the model what IS covered.
         return {

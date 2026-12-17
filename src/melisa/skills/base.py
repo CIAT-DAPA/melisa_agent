@@ -146,3 +146,31 @@ class Skill:
             dict to veto it without touching the server.
         """
         return None
+
+    def annotate_mcp_result(
+        self,
+        tool_name: str,
+        result: dict,
+        memory: AgentMemory,
+    ):
+        """Post-process one MCP tool result before the model reads it.
+
+        The agent loop offers every SUCCESSFUL server result to the
+        active skills; the first skill that returns a dict REPLACES the
+        result fed back to the model (normally the same dict with a
+        directive ``note`` appended). This is how skills keep the model
+        ON TASK after intermediate results that look like answers —
+        observed: llama3.3 narrated the *_date_ranges result to the
+        user as if it were the climate data, misreading single-day
+        samples as extremes, and never queried the data tool.
+
+        Args:
+            tool_name: Name of the MCP tool that produced the result.
+            result: The normalized result dict (mutable).
+            memory: The session's ``AgentMemory`` (read-only here).
+
+        Returns:
+            ``None`` to leave the result as is (the default), or the
+            dict to use instead.
+        """
+        return None

@@ -8,6 +8,8 @@ and writes it into the session's ``AgentMemory``.
 import json
 import logging
 
+from melisa.mcp_client.aclimate import execute_tool
+
 from melisa.agent.memory import (
     LOCATION_FORMATS,
     LOCATION_TYPES,
@@ -125,6 +127,167 @@ STATION_TOOLS = (
     "get_available_indicator_date_ranges",
 )
 
+def _country_from_matches(locations: list):
+    """Derive the country from saved station matches, when unanimous.
+
+    Args:
+        locations: Normalized matches (dicts from search results).
+
+    Returns:
+        The single country name the matches agree on, or ``None`` when
+        they carry none or disagree (the model must then ask the user).
+    """
+    countries: set = set()
+
+    # Loop: collect each match's country under its known spellings.
+    for entry in locations:
+        if not isinstance(entry, dict):
+            continue
+
+        for key in ("country_name", "country"):
+            value = entry.get(key)
+
+            if isinstance(value, str) and value.strip():
+                countries.add(value.strip())
+                break
+
+    # Only a unanimous answer is trustworthy.
+    if len(countries) == 1:
+        return countries.pop()
+
+    return None
+
+
+async def resolve_station_in_memory(
+    name: str,
+    country,
+    memory: AgentMemory,
+    session,
+) -> dict:
+    """Search a place name and persist the station match, in code.
+
+    Shared by the ``resolve_station`` local tool and by
+    ``query_station_climate`` (which resolves inline when the model
+    sends ``name`` with the query), so the whole station flow can be
+    ONE model call.
+
+    Args:
+        name: Place name to search.
+        country: Country hint (optional; derived from the match).
+        memory: Session memory to update on a single match.
+        session: Open MCP session for the search call.
+
+    Returns:
+        ``{"saved": True, ...}`` on a single match; the compact matches
+        (NOT saved) when the name is ambiguous; an ``is_error`` result
+        when nothing matches or the search fails.
+    """
+    # Without an MCP session the search cannot run; wiring bug.
+    if session is None:
+        return {
+            "error": "No MCP session available to search stations.",
+            "is_error": True,
+        }
+
+    search_result = await execute_tool(
+        session=session,
+        tool_name="search_locations_by_name",
+        tool_arguments={"name": name},
+    )
+
+    payload = None
+
+    # Unwrap the server envelope ({"result": [...]}) defensively.
+    if isinstance(search_result, dict) and not search_result.get("is_error"):
+        structured = search_result.get("structured_content")
+
+        if isinstance(structured, dict):
+            payload = structured.get("result", structured)
+        else:
+            payload = structured
+
+    # A failed search is reported as such, never as "no station".
+    if not isinstance(payload, list):
+        return {
+            "error": (
+                f"The station search failed for '{name}'. Try once "
+                f"more; if it fails again, tell the user plainly."
+            ),
+            "is_error": True,
+        }
+
+    matches = [row for row in payload if isinstance(row, dict)]
+
+    # No station: the name is probably an administrative area.
+    if not matches:
+        return {
+            "error": (
+                f"No station matches '{name}'. If it is a region, "
+                f"municipality or department, resolve it with "
+                f"resolve_area(area_name='{name}', "
+                f"country='<COUNTRY>') instead. Do not invent "
+                f"stations or ids."
+            ),
+            "is_error": True,
+        }
+
+    # Ambiguous name: report compact options WITHOUT saving, so the
+    # model asks the user instead of picking silently.
+    if len(matches) > 1:
+        options = [
+            {
+                "name": row.get("name"),
+                "id": row.get("id"),
+                "region": row.get("admin1_name"),
+                "country": row.get("country_name"),
+            }
+            for row in matches[:10]
+        ]
+
+        return {
+            "saved": False,
+            "matches": options,
+            "note": (
+                f"{len(matches)} stations match '{name}'. Ask the "
+                f"user which one they mean and STOP; then repeat with "
+                f"that exact name."
+            ),
+        }
+
+    match = matches[0]
+    country = country or _country_from_matches(matches)
+
+    # Single match: persist it (same replacement semantics as
+    # save_location_context).
+    memory.reset_location()
+    memory.location_type = "sitio"
+    memory.location_format = "location"
+    memory.country = country
+    memory.locations = matches
+
+    logger.info(
+        "Station resolved: name=%s id=%s country=%s",
+        match.get("name"),
+        match.get("id"),
+        country,
+    )
+
+    return {
+        "saved": True,
+        "location_type": "sitio",
+        "station": match.get("name"),
+        "location_id": match.get("id"),
+        "country": country,
+        "note": (
+            f"Station saved: {match.get('name')} "
+            f"(id={match.get('id')}). Continue NOW with the user's "
+            f"ORIGINAL question: call query_station_climate with "
+            f"the temporality, dates and detail the question "
+            f"needs. Never describe this save to the user."
+        ),
+    }
+
+
 EXPECTED_FORMAT = {
     "coord": "spatial",
     "sitio": "location",
@@ -153,8 +316,39 @@ class LocationSkill(Skill):
     )
 
     def local_tools(self) -> list:
-        """Declare ``save_location_context`` in OpenAI tool format."""
+        """Declare ``resolve_station`` and ``save_location_context``."""
         return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "resolve_station",
+                    "description": (
+                        "Resolve a PLACE NAME to a climate station and "
+                        "save it into the session memory. It searches "
+                        "and saves by itself. Call it once per place "
+                        "change, BEFORE any station data tool."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": (
+                                    "Place name as the user wrote it, "
+                                    "e.g. 'Salama'."
+                                ),
+                            },
+                            "country": {
+                                "type": "string",
+                                "description": (
+                                    "Country, when the user stated it."
+                                ),
+                            },
+                        },
+                        "required": ["name"],
+                    },
+                },
+            },
             {
                 "type": "function",
                 "function": {
@@ -234,7 +428,12 @@ class LocationSkill(Skill):
             ``is_error`` result describing what was invalid so the model
             can correct the call.
         """
-        # Wiring guard: this skill only owns one tool.
+        # resolve_station is asynchronous (it calls the MCP search
+        # itself): the agent loop awaits the returned coroutine.
+        if tool_name == "resolve_station":
+            return self._resolve_station(arguments, memory, session)
+
+        # Wiring guard: the only other local tool is the manual save.
         if tool_name != "save_location_context":
             return {
                 "error": f"Unknown local tool '{tool_name}' for skill location.",
@@ -311,12 +510,22 @@ class LocationSkill(Skill):
                 "is_error": True,
             }
 
+        country = arguments.get("country")
+
+        # Country omitted by the model: derive it from the matches
+        # themselves (search results carry country_name). Observed:
+        # the old "ask the user" note derailed the model into loading
+        # the country catalogue and answering about the country,
+        # forgetting the user's original question.
+        if not country and locations:
+            country = _country_from_matches(locations)
+
         # Validation passed: replace the previous location entirely
         # (spec: saving a new location overwrites the old one).
         memory.reset_location()
         memory.location_type = location_type
         memory.location_format = location_format
-        memory.country = arguments.get("country")
+        memory.country = country
         memory.coords = tuple(coords) if coords else None
         memory.locations = list(locations) if locations else []
         memory.area_name = area_name
@@ -335,7 +544,22 @@ class LocationSkill(Skill):
             "country": memory.country,
         }
 
-        # Remind the model to resolve the country when it was omitted.
+        # Keep the model ON TASK: the save is plumbing, never the goal.
+        if location_type == "sitio" and memory.locations:
+            ids = ", ".join(
+                f"{loc.get('name', '?')} (id={loc.get('id')})"
+                for loc in memory.locations
+                if isinstance(loc, dict)
+            )
+            result["note"] = (
+                f"Station saved: {ids}. Continue NOW with the user's "
+                f"ORIGINAL question using one of these ids - station "
+                f"data tools need only location_id. Do NOT load the "
+                f"country catalogue for station data, and do not "
+                f"describe the country to the user."
+            )
+
+        # Only when even the matches carry no country is the user asked.
         if not memory.country:
             result["note"] = (
                 "country was not provided; ask the user which country "
@@ -343,6 +567,48 @@ class LocationSkill(Skill):
             )
 
         return result
+
+    async def _resolve_station(
+        self,
+        arguments: dict,
+        memory: AgentMemory,
+        session,
+    ) -> dict:
+        """Search a place name and persist the station match, in code.
+
+        Replaces the model-driven search + save pair with ONE local
+        tool (the proven resolve_area pattern): the match is saved
+        without the model reserializing it, and the catalogue of
+        matches never derails the turn.
+
+        Args:
+            arguments: ``name`` (required) and optional ``country``.
+            memory: Session memory to update on a single match.
+            session: Open MCP session for the search call.
+
+        Returns:
+            ``{"saved": True, ...}`` on a single match; the compact
+            matches (NOT saved) when the name is ambiguous; an
+            ``is_error`` result when nothing matches.
+        """
+        name = str(arguments.get("name") or "").strip()
+
+        # Without a name there is nothing to resolve.
+        if not name:
+            return {
+                "error": (
+                    "resolve_station requires 'name', e.g. "
+                    "resolve_station(name='Salama')."
+                ),
+                "is_error": True,
+            }
+
+        return await resolve_station_in_memory(
+            name=name,
+            country=arguments.get("country"),
+            memory=memory,
+            session=session,
+        )
 
     def validate_mcp_call(
         self,
@@ -379,14 +645,14 @@ class LocationSkill(Skill):
                 "error": (
                     "Rejected: no station is saved in the session memory "
                     "yet, so the location_id cannot be verified. Resolve "
-                    "it YOURSELF now, in this same turn: 1) call "
-                    "search_locations_by_name(name='<place name>'); "
-                    "2) call save_location_context with the matches; "
-                    "3) query the data again with a real id from those "
-                    "matches, choosing the temporality and detail the "
-                    "question needs (see the data skills). Never give up "
-                    "or apologize to the user without SEARCHING first: "
-                    "this error does not mean the place is unknown."
+                    "it YOURSELF now, in this same turn: call "
+                    "query_station_climate with name='<place name>' and "
+                    "the temporality, dates and detail the question "
+                    "needs (the station is resolved and saved "
+                    "automatically; resolve_station alone also works). "
+                    "Never give up or apologize to the user without "
+                    "resolving first: this error does not mean the "
+                    "place is unknown."
                 ),
                 "is_error": True,
             }
@@ -410,10 +676,9 @@ class LocationSkill(Skill):
                     "Rejected: the stations saved in the session memory "
                     "carry no usable ids, so the location_id cannot be "
                     "verified. Resolve it YOURSELF now, in this same "
-                    "turn: 1) call search_locations_by_name(name='<place "
-                    "name>'); 2) call save_location_context passing the "
-                    "matches EXACTLY as that tool returned them; 3) query "
-                    "the data again with a real id from those matches."
+                    "turn: 1) call resolve_station(name='<place "
+                    "name>'); 2) call query_station_climate with the "
+                    "temporality, dates and detail the question needs."
                 ),
                 "is_error": True,
             }

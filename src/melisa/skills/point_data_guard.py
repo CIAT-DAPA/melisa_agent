@@ -120,7 +120,8 @@ def validate_layer_call(
                 f"load_country_config(country='{country_hint}'), then "
                 "retry this call copying workspace and store EXACTLY "
                 "from its spatial_climate_conf for the requested "
-                "temporality."
+                "temporality. For coordinates, prefer "
+                "query_point_climate: it assembles the call for you."
             ),
             "is_error": True,
         }
@@ -139,7 +140,9 @@ def validate_layer_call(
             "error": (
                 f"Rejected: workspace='{workspace}' store='{store}' are "
                 f"not published for this country — do not invent them. "
-                f"Valid workspace/store pairs (temporality): {valid}."
+                f"Valid workspace/store pairs (temporality): {valid}. "
+                f"Do not retry this tool: call query_point_climate "
+                f"instead — it picks workspace and store for you."
             ),
             "is_error": True,
         }
@@ -225,7 +228,8 @@ def validate_point_data_call(arguments: dict, memory: AgentMemory):
                 "memory. FIRST call save_location_context with "
                 "location_type='coord', location_format='spatial' and "
                 "coords=[lat, lon] EXACTLY as the user wrote them "
-                "(all decimals, never rounded), then retry this call."
+                "(all decimals, never rounded). Then call "
+                "query_point_climate, which assembles this call for you."
             ),
             "is_error": True,
         }

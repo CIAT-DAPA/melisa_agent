@@ -44,19 +44,18 @@ the request (detail level, country configuration, data queries).
      afterwards, when it truly appears nowhere>.
 
 2. The user gave a PLACE NAME (station, town, municipality, region):
-   - ALWAYS call search_locations_by_name FIRST, with the exact
-     argument name: search_locations_by_name(name='Salama').
-   - If it returns one or more matches: the location is a STATION SITE.
-     Call save_location_context with:
-     location_type="sitio", location_format="location",
-     locations=<the matches: name, id and country of each>,
-     country=<country of the matches>.
-     If several matches look alike, ask the user which one AFTER saving.
-   - If it returns NO matches: the location is an ADMINISTRATIVE AREA.
-     Call save_location_context with:
-     location_type="area", location_format="spatial",
-     area_name=<the name as the user wrote it>,
-     country=<country it belongs to, if known; otherwise omit and ask>.
+   - If the request asks for station DATA, skip straight to
+     query_station_climate(name='<name>', ...): it resolves and saves
+     the station by itself.
+   - To only resolve the place, call
+     resolve_station(name='<name as the user wrote it>'). It searches
+     the stations and SAVES the match by itself. Read its result:
+     - saved: true -> the location is a STATION SITE; continue with
+       the data flow using the saved id.
+     - several matches -> ask the user which one and STOP.
+     - error (no station found) -> the location is probably an
+       ADMINISTRATIVE AREA: follow the Spatial Analysis skill
+       (resolve_area) instead.
 
 3. ALWAYS try to identify the `country` the request refers to and include
    it in save_location_context. If you cannot determine it, ask the user

@@ -57,3 +57,37 @@ class ClimatologySkill(Skill):
             return None
 
         return validate_point_data_call(arguments, memory)
+
+    def annotate_mcp_result(
+        self,
+        tool_name: str,
+        result: dict,
+        memory: AgentMemory,
+    ):
+        """Append a stay-on-task note to the climatology ranges result.
+
+        Same protection the Historical Data skill applies to its range
+        tools: the ranges payload must never be narrated as an answer.
+
+        Args:
+            tool_name: Server tool that produced the result.
+            result: The normalized result dict.
+            memory: Session memory (unused).
+
+        Returns:
+            The result with the directive note, or ``None`` for tools
+            this skill does not annotate.
+        """
+        # Only the climatology range tool belongs to this skill.
+        if tool_name != "get_available_climate_climatology_date_ranges":
+            return None
+
+        result["note"] = (
+            "These are ONLY the available month ranges per variable, "
+            "NOT climate data. Do NOT answer the user from this "
+            "result. NOW call get_climatology with the location_id, "
+            "start_month/end_month within these ranges and the detail "
+            "the question needs, and answer from THAT."
+        )
+
+        return result
