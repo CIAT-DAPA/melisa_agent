@@ -488,6 +488,93 @@ def test_query_area_climate_map_passthrough() -> None:
     print("PASS query_area_climate map passthrough")
 
 
+def test_query_area_climate_resolves_inline() -> None:
+    """With 'area_name' in the call, the WHOLE area flow is one call.
+
+    Reproduces the observed failure: told to call resolve_area first,
+    the model asked the USER to confirm the area it already had.
+    """
+    memory = AgentMemory()
+    calls: list = []
+
+    original_execute = spatial_module.execute_tool
+    original_read = spatial_module.read_countries_resource
+
+    async def fake_read_countries(session):
+        calls.append(("read_countries_resource", {}))
+        return COUNTRY_ENTRIES
+
+    async def fake_execute_tool(session, tool_name, tool_arguments):
+        calls.append((tool_name, tool_arguments))
+
+        if tool_name == "list_admin_area_layers":
+            payload = LAYER_ENTRIES
+        elif tool_name == "find_admin_area":
+            payload = {
+                "total_matches": 1,
+                "matches": [{"properties": {"shapeName": "Baja Verapaz"}}],
+            }
+        else:
+            payload = {"ok": True}
+
+        return {
+            "is_error": False,
+            "structured_content": {"result": payload},
+        }
+
+    spatial_module.execute_tool = fake_execute_tool
+    spatial_module.read_countries_resource = fake_read_countries
+
+    try:
+        skill = SpatialAnalysisSkill()
+        result = asyncio.run(
+            skill.handle_tool(
+                "query_area_climate",
+                {
+                    "area_name": "Baja Verapaz",
+                    "country": "GUATEMALA",
+                    "variable": "prec",
+                    "temporality": "monthly",
+                    "start_date": "2023-01-01",
+                    "end_date": "2023-12-31",
+                },
+                memory,
+                session=object(),
+            )
+        )
+
+    finally:
+        spatial_module.execute_tool = original_execute
+        spatial_module.read_countries_resource = original_read
+
+    # The area got resolved and saved, and the stats call went out,
+    # all inside ONE model call.
+    assert result["is_error"] is False
+    assert memory.area_name == "Baja Verapaz"
+    assert calls[-1][0] == "get_polygon_climate_stats"
+    assert calls[-1][1]["description"] == "Baja Verapaz"
+    assert calls[-1][1]["store"] == "climate_historical_monthly_gt_prec"
+
+    # Without area in memory AND without area_name: ask for the name,
+    # never for user confirmation.
+    result = asyncio.run(
+        skill.handle_tool(
+            "query_area_climate",
+            {
+                "variable": "prec",
+                "temporality": "monthly",
+                "start_date": "2023-01-01",
+            },
+            AgentMemory(),
+            session=object(),
+        )
+    )
+    assert result["is_error"] is True
+    assert "adding area_name=" in result["error"]
+    assert "Never ask the user" in result["error"]
+    print("PASS query_area_climate resolves inline")
+
+
 def test_query_area_climate_corrective_errors() -> None:
     """Unknown variable, bad dates and missing area get clear errors."""
     memory = make_memory()
@@ -520,13 +607,13 @@ def test_query_area_climate_corrective_errors() -> None:
     assert result["is_error"] is True
     assert "YYYY-MM-DD" in result["error"]
 
-    # Without a resolved area the model is sent to resolve_area.
+    # Without a resolved area the correction asks for the area name.
     result = run_query(
         {"variable": "prec", "temporality": "monthly", "start_date": "2023-01-01"},
         AgentMemory(),
     )
     assert result["is_error"] is True
-    assert "resolve_area" in result["error"]
+    assert "adding area_name=" in result["error"]
     print("PASS query_area_climate corrective errors")
 
 
@@ -616,7 +703,8 @@ def test_guard_requires_resolved_area() -> None:
     )
 
     assert veto is not None and veto["is_error"] is True
-    assert "resolve_area" in veto["error"]
+    # The correction routes to the wrapper, never to the raw tool.
+    assert "query_area_climate" in veto["error"]
     assert "Never give up or apologize" in veto["error"]
     print("PASS guard requires resolved area")
 
@@ -632,9 +720,9 @@ def test_guard_vetoes_mismatched_area() -> None:
     )
 
     assert veto is not None and veto["is_error"] is True
-    # The exact saved values are given to copy.
-    assert "description='Baja Verapaz'" in veto["error"]
-    assert "Repeat the SAME call NOW" in veto["error"]
+    # The correction routes to the wrapper, never to a raw retry.
+    assert "Baja Verapaz" in veto["error"]
+    assert "query_area_climate" in veto["error"]
 
     # Case/space differences are tolerated, not vetoed.
     arguments = stats_args()
@@ -724,6 +812,7 @@ if __name__ == "__main__":
     test_resolve_area_text_summary_payload()
     test_query_area_climate_assembles_the_call()
     test_query_area_climate_map_passthrough()
+    test_query_area_climate_resolves_inline()
     test_query_area_climate_corrective_errors()
     test_fragment_loads_and_names_only_real_tools()
     test_base_prompt_routes_area_to_skill()

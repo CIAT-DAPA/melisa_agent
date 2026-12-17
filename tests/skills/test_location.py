@@ -102,6 +102,58 @@ def test_save_coord_and_area() -> None:
     print("PASS save coord + area (replacement + country note)")
 
 
+def test_sitio_save_derives_country_and_stays_on_task() -> None:
+    """Omitted country comes from the matches; the note keeps focus.
+
+    Reproduces the observed failure: the model saved Salama WITHOUT
+    country although the match carried country_name='GUATEMALA'; the
+    old "ask the user" note derailed it into load_country_config and it
+    answered about the country, forgetting the original question.
+    """
+    skill = LocationSkill()
+    memory = AgentMemory()
+
+    result = skill.handle_tool(
+        "save_location_context",
+        {
+            "location_type": "sitio",
+            "location_format": "location",
+            # No 'country' argument on purpose.
+            "locations": [
+                {"id": 188, "name": "Salama", "country_name": "GUATEMALA"}
+            ],
+        },
+        memory,
+    )
+
+    # The country is derived from the match, not asked for.
+    assert result.get("saved") is True
+    assert memory.country == "GUATEMALA"
+    assert result["country"] == "GUATEMALA"
+
+    # The note sends the model back to the ORIGINAL question with the
+    # id in hand, and away from the country catalogue.
+    assert "Salama (id=188)" in result["note"]
+    assert "ORIGINAL question" in result["note"]
+    assert "ask the user" not in result["note"]
+
+    # Matches without any country still ask the user (last resort).
+    memory2 = AgentMemory()
+    result = skill.handle_tool(
+        "save_location_context",
+        {
+            "location_type": "sitio",
+            "location_format": "location",
+            "locations": [{"id": 4, "name": "CONDAGUA"}],
+        },
+        memory2,
+    )
+    assert result.get("saved") is True
+    assert memory2.country is None
+    assert "ask the user" in result["note"]
+    print("PASS sitio save derives country + stays on task")
+
+
 def test_invalid_saves_are_errors() -> None:
     """Bad type, mismatched format or missing payloads return is_error."""
     skill = LocationSkill()
@@ -212,7 +264,6 @@ def test_loop_routes_local_tool() -> None:
         agent._run_agent_loop(
             session=None,
             tools=[],
-            system_prompt={"role": "system", "content": "test"},
         )
     )
 
@@ -291,12 +342,12 @@ def test_station_guard() -> None:
         "get_daily_climate", {"location_id": "12345"}, AgentMemory()
     )
     assert veto is not None and veto["is_error"] is True
-    assert "search_locations_by_name" in veto["error"]
-    # The message must NOT order a literal retry of the same call (the
-    # model was observed repeating daily+raw for a full year because of
-    # it), and it must be positive-imperative: observed give-up ("Lo
-    # siento, no tengo informacion sobre Salama") came right after a
-    # version that ended with a negation.
+    # The message routes through the code-side wrappers now...
+    assert "resolve_station" in veto["error"]
+    assert "query_station_climate" in veto["error"]
+    # ...and stays positive-imperative: observed give-up ("Lo siento,
+    # no tengo informacion sobre Salama") came right after a version
+    # that ended with a negation.
     assert "retry this call" not in veto["error"]
     assert "Resolve it YOURSELF now" in veto["error"]
     assert "Never give up or apologize" in veto["error"]
@@ -434,8 +485,91 @@ def test_station_guard_with_poisoned_memory() -> None:
 
     assert veto is not None and veto["is_error"] is True
     assert "no usable ids" in veto["error"]
-    assert "search_locations_by_name" in veto["error"]
+    assert "resolve_station" in veto["error"]
     print("PASS station guard with poisoned memory")
+
+
+def run_resolve_station(arguments, memory, search_payload, calls=None):
+    """Run resolve_station against a fake search tool."""
+    import melisa.skills.location.skill as location_module
+
+    calls = calls if calls is not None else []
+    original = location_module.execute_tool
+
+    async def fake_execute_tool(session, tool_name, tool_arguments):
+        calls.append((tool_name, tool_arguments))
+        return {
+            "is_error": False,
+            "structured_content": {"result": search_payload},
+        }
+
+    location_module.execute_tool = fake_execute_tool
+
+    try:
+        skill = LocationSkill()
+        return asyncio.run(
+            skill.handle_tool(
+                "resolve_station", arguments, memory, session=object()
+            )
+        )
+
+    finally:
+        location_module.execute_tool = original
+
+
+SALAMA_MATCH = {
+    "id": 188,
+    "name": "Salama",
+    "admin1_name": "Baja Verapaz",
+    "country_name": "GUATEMALA",
+}
+
+
+def test_resolve_station_single_match_saves() -> None:
+    """One match: searched, saved and country derived, in ONE call."""
+    memory = AgentMemory()
+    calls: list = []
+
+    result = run_resolve_station(
+        {"name": "Salama"}, memory, [SALAMA_MATCH], calls
+    )
+
+    assert result.get("saved") is True
+    assert result["location_id"] == 188
+    assert memory.location_type == "sitio"
+    assert memory.locations == [SALAMA_MATCH]
+    assert memory.country == "GUATEMALA"
+
+    # The search ran in code, once.
+    assert calls == [("search_locations_by_name", {"name": "Salama"})]
+
+    # The note sends the model straight to the data wrapper.
+    assert "query_station_climate" in result["note"]
+    print("PASS resolve_station single match saves")
+
+
+def test_resolve_station_ambiguous_and_none() -> None:
+    """Several matches ask the user; none redirects to areas."""
+    # Ambiguous: compact options, nothing saved.
+    memory = AgentMemory()
+    result = run_resolve_station(
+        {"name": "San"},
+        memory,
+        [SALAMA_MATCH, {"id": 4, "name": "CONDAGUA", "country_name": "COLOMBIA"}],
+    )
+
+    assert result.get("saved") is False
+    assert len(result["matches"]) == 2
+    assert memory.locations == []
+
+    # No matches: the name is probably an area.
+    memory = AgentMemory()
+    result = run_resolve_station({"name": "Narnia"}, memory, [])
+
+    assert result["is_error"] is True
+    assert "resolve_area" in result["error"]
+    assert memory.location_type is None
+    print("PASS resolve_station ambiguous + none")
 
 
 def test_fragment_has_resolution_procedure() -> None:
@@ -483,12 +617,15 @@ if __name__ == "__main__":
     # Each test is independent; run them all and fail loudly on error.
     test_save_sitio()
     test_save_coord_and_area()
+    test_sitio_save_derives_country_and_stays_on_task()
     test_invalid_saves_are_errors()
     test_loop_routes_local_tool()
     test_coords_serialization_shapes()
     test_station_guard()
     test_locations_serialization_shapes()
     test_station_guard_with_poisoned_memory()
+    test_resolve_station_single_match_saves()
+    test_resolve_station_ambiguous_and_none()
     test_fragment_has_resolution_procedure()
     test_session_store()
     print("\nAll location-skill tests passed.")

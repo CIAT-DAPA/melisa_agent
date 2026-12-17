@@ -35,29 +35,8 @@ logger = logging.getLogger(__name__)
 # that exists nowhere cannot trigger one search per published layer.
 MAX_FIND_ATTEMPTS = 8
 
-# Common spellings of each climate variable, mapped to the short name
-# the raster stores end with (climate_historical_monthly_co_prec).
-VARIABLE_ALIASES = {
-    "prec": "prec",
-    "precipitation": "prec",
-    "precipitacion": "prec",
-    "lluvia": "prec",
-    "rain": "prec",
-    "rainfall": "prec",
-    "tmax": "tmax",
-    "maximum temperature": "tmax",
-    "temperatura maxima": "tmax",
-    "tmin": "tmin",
-    "minimum temperature": "tmin",
-    "temperatura minima": "tmin",
-    "rad": "rad",
-    "solar radiation": "rad",
-    "radiacion solar": "rad",
-    "radiacion": "rad",
-    "et0": "et0",
-    "evapotranspiration": "et0",
-    "evapotranspiracion": "et0",
-}
+# The variable aliases are shared with the other query wrappers.
+from melisa.skills.raster_query import VARIABLE_ALIASES  # noqa: E402
 
 # MCP tools that query raster data clipped to an administrative area;
 # both take the same (layer, description, workspace, store, dates) shape.
@@ -285,6 +264,21 @@ class SpatialAnalysisSkill(Skill):
                     "parameters": {
                         "type": "object",
                         "properties": {
+                            "area_name": {
+                                "type": "string",
+                                "description": (
+                                    "Area name as the user wrote it "
+                                    "(e.g. 'Putumayo'); the area is "
+                                    "resolved and saved automatically. "
+                                    "Omit it to reuse the saved one."
+                                ),
+                            },
+                            "country": {
+                                "type": "string",
+                                "description": (
+                                    "Country the area belongs to."
+                                ),
+                            },
                             "variable": {
                                 "type": "string",
                                 "description": (
@@ -729,15 +723,37 @@ class SpatialAnalysisSkill(Skill):
             The polygon tool's result (images included for the loop to
             collect), or an ``is_error`` result with the correction.
         """
-        # The area must have been resolved first: it provides both the
-        # layer/description pair and the country configuration.
+        # The area must be resolved; with 'area_name' in the call it is
+        # resolved INLINE (same code path as resolve_area), so the
+        # whole area flow is ONE model call. Observed without this:
+        # told to call resolve_area first, the model asked the USER to
+        # confirm the area it already had in front of it.
+        area_name = str(arguments.get("area_name") or "").strip()
+
+        if (not memory.area_name or not memory.area_layer) and area_name:
+            resolved = await self._resolve_area(
+                {
+                    "area_name": area_name,
+                    "country": arguments.get("country"),
+                },
+                memory,
+                session,
+            )
+
+            # Ambiguity or failure is returned as is (ask the user /
+            # offer stations); a save falls through to the query.
+            if not resolved.get("saved"):
+                return resolved
+
         if not memory.area_name or not memory.area_layer:
             return {
                 "error": (
                     "Rejected: no administrative area is saved in the "
-                    "session memory. FIRST call resolve_area(area_name="
-                    "'<area name>', country='<COUNTRY>'), then repeat "
-                    "this call."
+                    "session memory. Repeat this call adding area_name="
+                    "'<the area the user named>' and country="
+                    "'<COUNTRY>' — the area is resolved automatically. "
+                    "Never ask the user to confirm an area they "
+                    "already named."
                 ),
                 "is_error": True,
             }
@@ -990,14 +1006,14 @@ class SpatialAnalysisSkill(Skill):
         if not memory.area_name or not memory.area_layer:
             return {
                 "error": (
-                    "Rejected: no administrative area is saved in the "
-                    "session memory, so layer/description cannot be "
-                    "verified. Resolve it YOURSELF now, in this same "
-                    "turn: 1) call resolve_area(area_name='<area "
-                    "name>', country='<COUNTRY>'); 2) repeat this call "
-                    "with the layer and description its result gives. "
-                    "Never give up or apologize to the user without "
-                    "resolving first."
+                    "Rejected: do not call this tool directly. Call "
+                    "query_area_climate(area_name='<area name>', "
+                    "country='<COUNTRY>', variable=..., "
+                    "temporality=..., start_date=..., end_date=..., "
+                    "output=...) NOW, in this same turn — it resolves "
+                    "the area and fills layer, description, workspace "
+                    "and store for you. Never give up or apologize to "
+                    "the user without trying it."
                 ),
                 "is_error": True,
             }
@@ -1017,12 +1033,12 @@ class SpatialAnalysisSkill(Skill):
                 "error": (
                     f"Rejected: layer='{arguments.get('layer')}' "
                     f"description='{arguments.get('description')}' do "
-                    f"not match the area saved in the session memory. "
-                    f"Repeat the SAME call NOW, in this same turn, with "
-                    f"layer='{memory.area_layer}' and "
-                    f"description='{memory.area_name}' copied EXACTLY. "
-                    f"If the user asked about a DIFFERENT area, resolve "
-                    f"it first (find_admin_area + save_area_context)."
+                    f"not match the area saved in the session memory "
+                    f"({memory.area_name}). Do not call this tool "
+                    f"directly: call query_area_climate(variable=..., "
+                    f"temporality=..., start_date=..., end_date=..., "
+                    f"output=...) NOW, in this same turn — it fills "
+                    f"layer, description, workspace and store for you."
                 ),
                 "is_error": True,
             }

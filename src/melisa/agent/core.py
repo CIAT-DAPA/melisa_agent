@@ -46,6 +46,34 @@ CANNED_REFUSAL_PATTERNS = (
     "tools do not cover",
 )
 
+# Final answers that merely narrate internal bookkeeping (observed:
+# "La ubicación ha sido guardada correctamente... ¿Cuál es su consulta?"
+# right after save_location_context, bouncing the question back to the
+# user instead of querying the data).
+PLUMBING_ECHO_PATTERNS = (
+    "ha sido guardada",
+    "ha sido guardado",
+    "guardada correctamente",
+    "guardado correctamente",
+    "has been saved",
+    "saved successfully",
+    "puedo continuar con la pregunta",
+    "continuar con la pregunta original",
+    # Internal raster plumbing must never reach the user (observed:
+    # "no tengo la información necesaria sobre el workspace y el
+    # store para ese país").
+    "workspace",
+)
+
+# Internal nudge after a plumbing echo: the context is saved, answer.
+PLUMBING_RETRY_MESSAGE = (
+    "You described internal bookkeeping, not an answer. The context is "
+    "already saved: answer the user's ORIGINAL question NOW, calling "
+    "the data tools you need with the ids from SESSION MEMORY. Never "
+    "mention saving, memory or internal steps to the user, and never "
+    "ask them to repeat their question."
+)
+
 # Internal nudge sent back to the model after a canned refusal. It only
 # lives inside the current turn: app.py rebuilds the next turn's memory
 # from Gradio's history, which keeps user/assistant text only.
@@ -178,16 +206,9 @@ class AClimateAgent:
                 "Tools: %s", [tool["function"]["name"] for tool in all_tools]
             )
 
-            system_prompt = build_system_prompt(
-                tools=all_tools,
-                skills=self.skills,
-                memory=self.state,
-            )
-
             return await self._run_agent_loop(
                 session=session,
                 tools=all_tools,
-                system_prompt=system_prompt,
             )
 
     def _collect_local_tools(self) -> list:
@@ -240,6 +261,42 @@ class AClimateAgent:
 
         return None
 
+    def _annotate_mcp_result(self, tool_name: str, result: dict) -> dict:
+        """Let active skills post-process a successful MCP result.
+
+        Args:
+            tool_name: Server tool that produced the result.
+            result: The normalized result dict.
+
+        Returns:
+            The first annotation returned by a skill (registration
+            order), or the original result. A skill that raises inside
+            its annotator is logged and skipped: an annotation bug must
+            never lose a real result.
+        """
+        # Loop: first skill that annotates wins (registration order).
+        for skill in self.skills:
+            try:
+                annotated = skill.annotate_mcp_result(
+                    tool_name=tool_name,
+                    result=result,
+                    memory=self.state,
+                )
+
+            except Exception:
+                # A broken annotator is a bug in the skill, not a
+                # reason to drop the server's result: log and continue.
+                logger.exception(
+                    "annotate_mcp_result failed in skill '%s'", skill.name
+                )
+                continue
+
+            # A dict means this skill rewrote/annotated the result.
+            if annotated is not None:
+                return annotated
+
+        return result
+
     def _find_skill_for_tool(self, tool_name: str):
         """Find the active skill that owns a local tool, if any.
 
@@ -262,14 +319,19 @@ class AClimateAgent:
         self,
         session: Any,
         tools: list,
-        system_prompt: dict,
     ) -> str:
         """Run the iterative tool-calling loop for one user turn.
+
+        The system prompt is REBUILT on every iteration so the SESSION
+        MEMORY block reflects the live state. Observed with the stale
+        once-per-turn prompt: the model saved the coordinates, a tool
+        note told it "the location is already in SESSION MEMORY", but
+        the prompt it read still showed an empty memory — and it asked
+        the user what the original question was.
 
         Args:
             session: Open MCP session (passed to ``execute_tool``).
             tools: OpenAI-format tool definitions for the LLM call.
-            system_prompt: System message produced by the prompt builder.
 
         Returns:
             The final assistant text for this turn (normal answer, stall
@@ -316,6 +378,15 @@ class AClimateAgent:
         for iteration in range(1, self.settings.max_iterations + 1):
             logger.debug("Agent iteration %s", iteration)
             logger.debug("Memory: %s", self.memory)
+
+            # The system prompt is rebuilt EVERY iteration: tool calls
+            # like save_location_context mutate the session state, and
+            # the SESSION MEMORY block must show it within this turn.
+            system_prompt = build_system_prompt(
+                tools=tools,
+                skills=self.skills,
+                memory=self.state,
+            )
 
             # Time the LLM call: anomalous latencies (e.g. a model
             # generating a very long give-up answer) show up in the log.
@@ -369,10 +440,13 @@ class AClimateAgent:
                     "It was not possible to generate a response for the query."
                 )
 
-                # Canned refusals are not answers: retry ONCE with a
-                # corrective note; a repeat gets an honest fallback so
-                # the training artifact never reaches the user.
-                if self._is_canned_refusal(final_content):
+                # Non-answers (canned refusals, internal-bookkeeping
+                # echoes) are never accepted: retry ONCE with the
+                # matching corrective note; a repeat gets an honest
+                # fallback so the artifact never reaches the user.
+                retry_message = self._classify_non_answer(final_content)
+
+                if retry_message is not None:
                     if (
                         not refusal_retried
                         and iteration < self.settings.max_iterations
@@ -380,9 +454,8 @@ class AClimateAgent:
                         refusal_retried = True
 
                         logger.warning(
-                            "Canned tool-use refusal detected at "
-                            "iteration %s - retrying with a corrective "
-                            "note: %s",
+                            "Non-answer detected at iteration %s - "
+                            "retrying with a corrective note: %s",
                             iteration,
                             final_content[:200],
                         )
@@ -396,13 +469,13 @@ class AClimateAgent:
                         self.memory.append(
                             {
                                 "role": "user",
-                                "content": REFUSAL_RETRY_MESSAGE,
+                                "content": retry_message,
                             }
                         )
                         continue
 
                     logger.warning(
-                        "Turn ended at iteration %s: canned refusal "
+                        "Turn ended at iteration %s: non-answer "
                         "repeated - returning the honest fallback",
                         iteration,
                     )
@@ -619,6 +692,14 @@ class AClimateAgent:
                             # last_images for the UI.
                             result = self._collect_result_images(result)
 
+                            # Skills may append a directive note to a
+                            # successful result (e.g. "these are only
+                            # the ranges, now query the data").
+                            if not result.get("is_error"):
+                                result = self._annotate_mcp_result(
+                                    tool_name, result
+                                )
+
                             # Only a call that actually reached the
                             # server counts as progress and is cached
                             # for the repetition guard.
@@ -794,6 +875,34 @@ class AClimateAgent:
         return any(
             pattern in lowered for pattern in CANNED_REFUSAL_PATTERNS
         )
+
+    @staticmethod
+    def _classify_non_answer(content: str):
+        """Classify a final text that is not a real answer, if any.
+
+        Two families are detected (both observed live): canned tool-use
+        refusals, and echoes of internal bookkeeping ("la ubicación ha
+        sido guardada... ¿cuál es su consulta?") that bounce the
+        question back to the user.
+
+        Args:
+            content: The model's final text for an iteration.
+
+        Returns:
+            The corrective retry message to inject, or ``None`` when
+            the text is an acceptable answer.
+        """
+        lowered = content.casefold()
+
+        # Canned refusals take their own corrective message.
+        if any(pattern in lowered for pattern in CANNED_REFUSAL_PATTERNS):
+            return REFUSAL_RETRY_MESSAGE
+
+        # Plumbing echoes take the back-to-the-question message.
+        if any(pattern in lowered for pattern in PLUMBING_ECHO_PATTERNS):
+            return PLUMBING_RETRY_MESSAGE
+
+        return None
 
     @staticmethod
     def _extract_text_tool_calls(content: str, valid_tool_names: set) -> list:
