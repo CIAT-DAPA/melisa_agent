@@ -133,7 +133,7 @@ def build_app() -> gr.ChatInterface:
         title="Melisa Agent - AClimate",
         description=(
             "Asistente de informacion agroclimatica para todos los países disponibles en "
-            "AClimate https://www.aclimate.org/."
+            "AClimate https://www.aclimate.org/"
         ),
     )
 

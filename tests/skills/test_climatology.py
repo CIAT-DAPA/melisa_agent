@@ -94,7 +94,7 @@ def test_base_prompt_migrated() -> None:
 
     # The coord guidance now lives in the data skills; the base prompt
     # only keeps the routing rule that layer params come from the config.
-    assert "configuracion" in base and "nunca se inventan" in base
+    assert "configuration in memory" in base and "never invented" in base
     print("PASS base prompt migrated to the updated server")
 
 

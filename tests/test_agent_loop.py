@@ -688,6 +688,39 @@ def test_repeated_canned_refusal_gets_honest_fallback() -> None:
     print("PASS repeated canned refusal gets honest fallback")
 
 
+def test_english_giveup_is_retried() -> None:
+    """The bare English give-up (mistral-small3.2) triggers the retry.
+
+    Reproduces the observed failure: asked a plain answerable question,
+    the model called no tool and answered 'It was not possible to
+    generate a response for the query.'.
+    """
+    answer, executed, agent = asyncio.run(
+        run_script(
+            [
+                (
+                    "text",
+                    "It was not possible to generate a response for "
+                    "the query.",
+                ),
+                ("tools", [("get_daily_climate", {"location_id": 4})]),
+                ("final", "El dia mas lluvioso fue el 29 de julio."),
+            ]
+        )
+    )
+
+    # The user receives the real answer, never the canned give-up.
+    assert answer == "El dia mas lluvioso fue el 29 de julio."
+    assert len(executed) == 1
+
+    # The corrective note was injected inside the turn's memory.
+    user_messages = [
+        m["content"] for m in agent.memory if m.get("role") == "user"
+    ]
+    assert any("That was not an answer" in m for m in user_messages)
+    print("PASS english give-up is retried")
+
+
 PLUMBING_ECHO = (
     'La ubicación ha sido guardada correctamente como "sitio" con el '
     "nombre Salama. ¿Cuál es su consulta sobre Salama?"
@@ -754,10 +787,10 @@ def test_country_offer_case_is_scoped() -> None:
     """The country-offer special case excludes messages with a location."""
     from melisa.agent.prompt_builder import BASE_PROMPT_TEMPLATE
 
-    assert "SOLO aplica cuando el mensaje NO trae ningun sitio" in (
+    assert "ONLY applies when the message carries NO site" in (
         BASE_PROMPT_TEMPLATE
     )
-    assert "nunca de oferta del pais" in BASE_PROMPT_TEMPLATE
+    assert "country-offering one" in BASE_PROMPT_TEMPLATE
     print("PASS country-offer case is scoped")
 
 
@@ -913,6 +946,7 @@ if __name__ == "__main__":
     test_mcp_results_are_annotated_by_skills()
     test_canned_refusal_is_retried()
     test_repeated_canned_refusal_gets_honest_fallback()
+    test_english_giveup_is_retried()
     test_plumbing_echo_is_retried()
     test_workspace_leak_is_retried()
     test_country_offer_case_is_scoped()

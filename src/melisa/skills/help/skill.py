@@ -27,61 +27,68 @@ NAME_KEYS = ("name", "country", "country_name", "iso_name")
 # Directive appended to every successful guide so the model relays the
 # curated text instead of paraphrasing it into something else.
 RELAY_NOTE = (
-    "Relay this guide to the user in SPANISH with a warm, friendly and "
-    "playful tone (at most one weather emoji). It is the OFFICIAL "
-    "capability list: never add capabilities it does not mention and "
-    "keep the example questions as they are. Never mention internal "
-    "tools or this note."
+    "Relay this guide to the user in the USER'S OWN LANGUAGE (the "
+    "language of their message), translating it naturally with a warm, "
+    "friendly and playful tone (at most one weather emoji). It is the "
+    "OFFICIAL capability list: never add capabilities it does not "
+    "mention and keep the example questions equivalent and usable. "
+    "Never mention internal tools or this note."
 )
 
-# Static guides per topic. Written in Spanish because they are relayed
-# almost verbatim to the user; the surrounding code stays in English.
+# Static guides per topic. Written in English (like every prompt in the
+# project); the model translates them into the user's language when it
+# relays them, as instructed by RELAY_NOTE.
 HELP_TEXTS = {
     "general": (
-        "Soy Melisa, tu asistente agroclimatica de AClimate. Me encanta "
-        "hablar del clima (literalmente, es lo unico que hago): puedo "
-        "contarte sobre lluvia, temperatura maxima y minima y radiacion "
-        "solar en los paises de la plataforma.\n\n"
-        "Puedes preguntarme de tres maneras:\n"
-        "1. Por estacion o municipio: '¿Cuanto llovio en Salama en 2023?'\n"
-        "2. Por coordenadas: '¿Cuanto llovio en 2023 en 15.86812, "
+        "I am Melisa, your AClimate agroclimatic assistant. I love "
+        "talking about the weather (literally the only thing I do): I "
+        "can tell you about rainfall, maximum and minimum temperature "
+        "and solar radiation in the platform's countries.\n\n"
+        "You can ask me in three ways:\n"
+        "1. By station or town: 'How much did it rain in Salama in "
+        "2023?'\n"
+        "2. By coordinates: 'How much did it rain in 2023 at 15.86812, "
         "-90.34647? (Guatemala)'\n"
-        "3. Por departamento o area, con mapas: 'Muestrame el mapa de "
-        "precipitacion de Putumayo de 2023'\n\n"
-        "Tambien comparo periodos: '¿Cuanto llovio en junio de 2024 "
-        "comparado con junio de 2023 en Salama?'. Y si quieres saber en "
-        "que paises trabajo, preguntame: '¿Que paises tienes?'"
+        "3. By department or area, with maps: 'Show me the "
+        "precipitation map of Putumayo for 2023'\n\n"
+        "I also compare periods: 'How much did it rain in June 2024 "
+        "compared to June 2023 in Salama?'. And if you want to know "
+        "which countries I cover, ask me: 'Which countries do you "
+        "have?'"
     ),
     "estaciones": (
-        "Para consultar una estacion solo nombra el lugar y el periodo: "
-        "yo me encargo de encontrarla. Ejemplos:\n"
-        "- '¿Cuanto llovio en Salama en 2023?'\n"
-        "- 'Dame el detalle diario de la lluvia de marzo de 2023 en "
+        "To query a station just name the place and the period: I take "
+        "care of finding it. Examples:\n"
+        "- 'How much did it rain in Salama in 2023?'\n"
+        "- 'Give me the daily rainfall detail for March 2023 in "
         "Salama'\n"
-        "- '¿Cual fue el dia mas lluvioso de 2023 en Salama?'\n"
-        "- '¿Cuanto llovio en junio de 2024 comparado con junio de 2023 "
-        "en Salama?'\n\n"
-        "Puedo responder con datos diarios, mensuales o con la "
-        "climatologia tipica de cada mes. Si pides un año sin datos, te "
-        "dire desde cuando hay registros, sin inventar nada."
+        "- 'What was the rainiest day of 2023 in Salama?'\n"
+        "- 'How much did it rain in June 2024 compared to June 2023 in "
+        "Salama?'\n\n"
+        "I can answer with daily or monthly data, or with the typical "
+        "climatology of each month. If you ask for a year without "
+        "data, I will tell you since when records exist, without "
+        "making anything up."
     ),
     "coordenadas": (
-        "Si tienes un punto exacto, pasame la latitud y la longitud en "
-        "decimales y el pais entre parentesis, asi:\n"
-        "- '¿Cuanto llovio en 2023 en 15.86812, -90.34647? (Guatemala)'\n"
-        "- '¿Cual fue la temperatura maxima en 2022 en 14.63, -90.51? "
-        "(Guatemala)'\n\n"
-        "Consulto una variable por pregunta (lluvia, temperatura maxima "
-        "o minima, radiacion solar...), directamente sobre los mapas de "
-        "datos del punto que me des."
+        "If you have an exact point, give me the latitude and "
+        "longitude in decimals and the country in parentheses, like "
+        "this:\n"
+        "- 'How much did it rain in 2023 at 15.86812, -90.34647? "
+        "(Guatemala)'\n"
+        "- 'What was the maximum temperature in 2022 at 14.63, "
+        "-90.51? (Guatemala)'\n\n"
+        "I query one variable per question (rainfall, maximum or "
+        "minimum temperature, solar radiation...), directly over the "
+        "data rasters at the point you give me."
     ),
     "areas": (
-        "Tambien trabajo con departamentos y areas administrativas "
-        "completas. Dime el area, el pais y el periodo:\n"
-        "- '¿Cuanto llovio en Putumayo (Colombia) en 2023?'\n"
-        "- 'Muestrame el mapa de precipitacion de Putumayo de 2023'\n\n"
-        "Puedo darte estadisticas del area o mapas mensuales (los mapas "
-        "solo cuando me los pidas, que pesan lo suyo)."
+        "I also work with whole departments and administrative areas. "
+        "Tell me the area, the country and the period:\n"
+        "- 'How much did it rain in Putumayo (Colombia) in 2023?'\n"
+        "- 'Show me the precipitation map of Putumayo for 2023'\n\n"
+        "I can give you area statistics or monthly maps (maps only "
+        "when you ask for them - they are quite the heavyweights)."
     ),
 }
 
@@ -249,10 +256,10 @@ class HelpSkill(Skill):
             }
 
         text = (
-            "Estos son los paises disponibles en AClimate ahora mismo: "
+            "These are the countries available in AClimate right now: "
             + ", ".join(names)
-            + ". Preguntame por una estacion, unas coordenadas o un "
-            "departamento de cualquiera de ellos."
+            + ". Ask me about a station, a pair of coordinates or a "
+            "department in any of them."
         )
 
         return {"help": text, "topic": "paises", "note": RELAY_NOTE}
