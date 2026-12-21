@@ -629,9 +629,9 @@ def test_base_prompt_truncation_and_internals_rules() -> None:
     base = BASE_PROMPT_TEMPLATE
 
     # Truncation is resolved by the agent, never delegated to the user.
-    assert "NUNCA le pidas al usuario que refine" in base
+    assert "NEVER ask the user to refine" in base
     # Internal parameters and tool names never reach the user.
-    assert "detalles internos" in base
+    assert "internal system details" in base
     print("PASS base prompt truncation + internals rules")
 
 
