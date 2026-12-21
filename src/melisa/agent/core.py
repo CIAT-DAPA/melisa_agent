@@ -44,6 +44,12 @@ CANNED_REFUSAL_PATTERNS = (
     "please enhance them",
     "functions do not cover",
     "tools do not cover",
+    # Observed with mistral-small3.2: a bare English give-up with no
+    # tool calls ("It was not possible to generate a response for the
+    # query."), delivered even for answerable Spanish questions.
+    "not possible to generate a response",
+    "unable to generate a response",
+    "cannot generate a response",
 )
 
 # Final answers that merely narrate internal bookkeeping (observed:
@@ -88,9 +94,13 @@ REFUSAL_RETRY_MESSAGE = (
 
 # Honest fallback (in the product's language) when the model repeats
 # the canned refusal even after the corrective retry.
+# Emitted directly by code (no LLM call), so it cannot adapt to the
+# user's language at runtime: it is bilingual on purpose.
 REFUSAL_FALLBACK_ANSWER = (
     "Lo siento, tuve un problema interno al procesar tu consulta en "
-    "este intento. Por favor enviala de nuevo."
+    "este intento. Por favor enviala de nuevo. / Sorry, I hit an "
+    "internal problem processing your request this time. Please send "
+    "it again."
 )
 
 

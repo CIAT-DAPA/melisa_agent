@@ -10,6 +10,7 @@ from melisa.skills.base import Skill
 from melisa.skills.climatology.skill import ClimatologySkill
 from melisa.skills.country_config.skill import CountryConfigSkill
 from melisa.skills.detail_level.skill import DetailLevelSkill
+from melisa.skills.help.skill import HelpSkill
 from melisa.skills.historical_data.skill import HistoricalDataSkill
 from melisa.skills.location.skill import LocationSkill
 from melisa.skills.spatial_analysis.skill import SpatialAnalysisSkill
@@ -21,6 +22,7 @@ ACTIVE_SKILLS: list = [
     ClimatologySkill(),
     HistoricalDataSkill(),
     SpatialAnalysisSkill(),
+    HelpSkill(),
 ]
 
 
