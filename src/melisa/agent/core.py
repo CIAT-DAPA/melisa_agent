@@ -392,6 +392,17 @@ class AClimateAgent:
             # generating a very long give-up answer) show up in the log.
             llm_started = time.monotonic()
 
+            # Provider-specific extras, built per call so models that do
+            # not understand them never receive them. ``think=False`` asks
+            # Ollama to skip the "thinking" phase of reasoning models
+            # (qwen3, deepseek-r1, ...), recovering their latency.
+            extra_llm_kwargs: dict[str, Any] = {}
+
+            # Conditional: only attach ``think`` when the operator enabled
+            # ACLIMATE_AGENT_DISABLE_THINKING in the environment.
+            if self.settings.disable_thinking:
+                extra_llm_kwargs["think"] = False
+
             response = await acompletion(
                 model=self.settings.model,
                 api_base=self.settings.api_base,
@@ -403,6 +414,7 @@ class AClimateAgent:
                 max_tokens=self.settings.max_tokens,
                 temperature=self.settings.temperature,
                 num_ctx=self.settings.num_ctx,
+                **extra_llm_kwargs,
             )
 
             logger.debug(
