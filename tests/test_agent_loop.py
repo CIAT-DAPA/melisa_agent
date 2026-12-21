@@ -856,6 +856,43 @@ def test_prompt_builder_includes_memory_and_skills() -> None:
     print("PASS prompt builder")
 
 
+def test_disable_thinking_flag_controls_llm_kwargs() -> None:
+    """``think=False`` is sent only when ``disable_thinking`` is enabled.
+
+    Reasoning models served by Ollama (qwen3, deepseek-r1, ...) accept a
+    ``think`` parameter that turns off their internal reasoning phase.
+    The loop must attach it when the setting is on, and must NOT send it
+    otherwise (models without a thinking mode could reject it).
+    """
+    # Local import: ``replace`` is only needed by this test (it clones
+    # the frozen Settings dataclass with one field changed).
+    from dataclasses import replace
+
+    # The loop below runs once per flag value being verified.
+    for flag in (False, True):
+        agent = AClimateAgent(
+            replace(make_settings(), disable_thinking=flag), skills=[]
+        )
+        captured: dict = {}
+
+        async def fake_completion(**kwargs):
+            """Capture the LLM-call kwargs and answer immediately."""
+            captured.update(kwargs)
+            return make_response(FakeMessage("done", None))
+
+        core_module.acompletion = fake_completion
+
+        asyncio.run(agent._run_agent_loop(session=None, tools=[]))
+
+        # Conditional: each branch checks the contract for one flag value.
+        if flag:
+            assert captured.get("think") is False
+        else:
+            assert "think" not in captured
+
+    print("PASS disable-thinking flag")
+
+
 if __name__ == "__main__":
     # Each test is independent; run them all and fail loudly on error.
     test_happy_path()
@@ -880,5 +917,6 @@ if __name__ == "__main__":
     test_workspace_leak_is_retried()
     test_country_offer_case_is_scoped()
     test_loop_exit_reasons_are_logged()
+    test_disable_thinking_flag_controls_llm_kwargs()
     test_prompt_builder_includes_memory_and_skills()
     print("\nAll agent-loop tests passed.")

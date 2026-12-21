@@ -34,6 +34,12 @@ class Settings:
         log_level: Logging level for the ``melisa`` loggers (DEBUG, INFO,
             WARNING, ...). INFO shows every tool call with its arguments;
             DEBUG adds full tool results and the per-iteration memory.
+        disable_thinking: When True, the LLM call carries ``think=False``
+            so reasoning models served by Ollama (qwen3, deepseek-r1, ...)
+            skip their internal "thinking" phase and answer directly. This
+            recovers the latency those models otherwise spend reasoning.
+            Leave it False for models without a thinking mode (llama3.3,
+            mistral, ...): they could reject the unknown parameter.
         max_tool_result_chars: Maximum characters of ONE tool result kept
             in the conversation. Larger results are truncated with a
             marker telling the model to refine its query. This protects
@@ -54,6 +60,7 @@ class Settings:
     num_ctx: int
     log_level: str
     max_tool_result_chars: int
+    disable_thinking: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -85,4 +92,9 @@ class Settings:
             max_tool_result_chars=int(
                 os.getenv("ACLIMATE_AGENT_MAX_TOOL_RESULT_CHARS", "6000")
             ),
+            # Accepted truthy spellings: "true", "1", "yes" (any casing).
+            disable_thinking=os.getenv(
+                "ACLIMATE_AGENT_DISABLE_THINKING", "false"
+            ).strip().lower()
+            in ("true", "1", "yes"),
         )
